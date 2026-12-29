@@ -1,63 +1,287 @@
-"""任务管理接口骨架。业务实现见 docs/05 开发计划 P2。"""
+"""任务管理接口（docs/03 第 3.3 节）。
+
+状态转移统一由 services/task 执行；权限按 docs/03 表格判定：
+创建需 developer，详情/事件/Run 需项目成员，启动/取消/恢复需创建者或 maintainer。
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+import uuid
+from typing import Annotated
 
-from apps.api.dependencies import get_current_user
-from packages.common.errors import NotImplementedYetError
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from apps.api.dependencies import CurrentUserDep, get_current_user
+from packages.common.errors import NotImplementedYetError, PermissionDeniedError
+from packages.db.session import get_session
+from packages.permissions import (
+    PlatformRole,
+    ProjectRole,
+    ensure_platform_role,
+    ensure_project_role,
+)
+from packages.schemas import (
+    AgentRunResponse,
+    CurrentUser,
+    Page,
+    PageParams,
+    TaskCancelRequest,
+    TaskCreateRequest,
+    TaskEventResponse,
+    TaskResponse,
+    TaskResumeRequest,
+)
+from services.project.service import ProjectService
+from services.task.service import AgentRunInfo, TaskEventInfo, TaskInfo, TaskService
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
-
-@router.post("", summary="创建任务")
-async def create_task() -> None:
-    raise NotImplementedYetError("任务创建（P2-1）")
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
-@router.get("", summary="任务列表")
-async def list_tasks() -> None:
-    raise NotImplementedYetError("任务列表（P2-10）")
+def _is_platform_admin(user: CurrentUser) -> bool:
+    return user.platform_role == str(PlatformRole.PLATFORM_ADMIN)
 
 
-@router.get("/{task_id}", summary="任务详情")
-async def get_task(task_id: str) -> None:
-    raise NotImplementedYetError("任务详情（P2-10）")
+def _to_response(task: TaskInfo) -> TaskResponse:
+    return TaskResponse(
+        task_id=task.id,
+        task_no=task.task_no,
+        project_key=task.project_key,
+        project_name=task.project_name,
+        title=task.title,
+        description=task.description,
+        task_type=task.task_type,
+        priority=task.priority,
+        status=task.status,
+        creator_external_id=task.creator_external_id,
+        source_channel=task.source_channel,
+        source_event_id=task.source_event_id,
+        current_version=task.current_version,
+        solution_version=task.solution_version,
+        snapshot_id=task.snapshot_id,
+        token_budget=task.token_budget,
+        token_used=task.token_used,
+        cost_amount=task.cost_amount,
+        error_message=task.error_message,
+        version=task.version,
+        created_at=task.created_at,
+        updated_at=task.updated_at,
+        completed_at=task.completed_at,
+    )
 
 
-@router.post("/{task_id}/start", summary="启动任务")
-async def start_task(task_id: str) -> None:
-    raise NotImplementedYetError("任务启动（P2-1）")
+def _to_event_response(event: TaskEventInfo) -> TaskEventResponse:
+    return TaskEventResponse(
+        id=event.id,
+        event_type=event.event_type,
+        from_status=event.from_status,
+        to_status=event.to_status,
+        actor_type=event.actor_type,
+        actor_id=event.actor_id,
+        agent_run_id=event.agent_run_id,
+        payload=event.payload,
+        trace_id=event.trace_id,
+        created_at=event.created_at,
+    )
 
 
-@router.post("/{task_id}/cancel", summary="取消任务")
-async def cancel_task(task_id: str) -> None:
-    raise NotImplementedYetError("任务取消（P2-1）")
+def _to_run_response(run: AgentRunInfo) -> AgentRunResponse:
+    return AgentRunResponse(
+        run_id=run.id,
+        task_id=run.task_id,
+        task_version=run.task_version,
+        agent_type=run.agent_type,
+        stage=run.stage,
+        model_name=run.model_name,
+        model_provider=run.model_provider,
+        prompt_version=run.prompt_version,
+        snapshot_id=run.snapshot_id,
+        status=run.status,
+        attempt=run.attempt,
+        input=run.input,
+        output=run.output,
+        token_usage=run.token_usage,
+        tool_calls=run.tool_calls,
+        error_code=run.error_code,
+        error_message=run.error_message,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+    )
 
 
-@router.post("/{task_id}/resume", summary="补充信息后恢复任务")
-async def resume_task(task_id: str) -> None:
-    raise NotImplementedYetError("任务恢复（P2-1）")
+async def _ensure_readable(task: TaskInfo, user: CurrentUser, projects: ProjectService) -> None:
+    """项目成员或任务创建者可读；平台管理员放行。"""
+    if _is_platform_admin(user) or task.creator_external_id == user.external_id:
+        return
+    if task.project_key is not None:
+        roles = await projects.roles_for(project_key=task.project_key, external_id=user.external_id)
+        if roles:
+            return
+    raise PermissionDeniedError(
+        "不是该项目成员", details={"task_no": task.task_no, "layer": "project_member"}
+    )
 
 
-@router.get("/{task_id}/events", summary="任务事件")
-async def list_task_events(task_id: str) -> None:
-    raise NotImplementedYetError("任务事件流（P2-10）")
+async def _ensure_actor(task: TaskInfo, user: CurrentUser, projects: ProjectService) -> None:
+    """创建者或项目 maintainer 可执行启动/取消/恢复；平台管理员放行。"""
+    if _is_platform_admin(user) or task.creator_external_id == user.external_id:
+        return
+    if task.project_key is not None:
+        roles = await projects.roles_for(project_key=task.project_key, external_id=user.external_id)
+        ensure_project_role(roles, ProjectRole.MAINTAINER)
+        return
+    raise PermissionDeniedError(
+        "只有任务创建者或项目维护者可执行该操作",
+        details={"task_no": task.task_no, "layer": "task_actor"},
+    )
 
 
-@router.get("/{task_id}/runs", summary="Agent 执行记录列表")
-async def list_task_runs(task_id: str) -> None:
-    raise NotImplementedYetError("Agent 执行记录（P2-10）")
+@router.post("", response_model=TaskResponse, summary="创建任务")
+async def create_task(
+    payload: TaskCreateRequest, user: CurrentUserDep, session: SessionDep
+) -> TaskResponse:
+    ensure_platform_role(
+        PlatformRole(user.platform_role), PlatformRole.PLATFORM_ADMIN, PlatformRole.DEVELOPER
+    )
+    task = await TaskService(session).create(
+        project_key=payload.project_key,
+        title=payload.title,
+        description=payload.description,
+        raw_input=payload.raw_input,
+        task_type=payload.task_type,
+        priority=payload.priority,
+        source_channel=payload.source_channel,
+        source_event_id=payload.source_event_id,
+        constraints=payload.constraints,
+        creator_external_id=user.external_id,
+        creator_name=user.name,
+        creator_role=user.platform_role,
+    )
+    await session.commit()
+    return _to_response(task)
 
 
-@router.get("/{task_id}/runs/{run_id}", summary="Agent 执行记录详情")
-async def get_task_run(task_id: str, run_id: str) -> None:
-    raise NotImplementedYetError("Agent 执行记录详情（P2-10）")
+@router.get("", response_model=Page[TaskResponse], summary="任务列表")
+async def list_tasks(
+    user: CurrentUserDep,
+    session: SessionDep,
+    page: Annotated[PageParams, Query()],
+    project_key: Annotated[str | None, Query(max_length=64)] = None,
+    status: Annotated[str | None, Query(max_length=32)] = None,
+    creator: Annotated[str | None, Query(max_length=128, description="创建人 external_id")] = None,
+) -> Page[TaskResponse]:
+    items, total = await TaskService(session).list_tasks(
+        external_id=user.external_id,
+        is_platform_admin=_is_platform_admin(user),
+        project_key=project_key,
+        status=status,
+        creator_external_id=creator,
+        limit=page.page_size,
+        offset=page.offset,
+    )
+    return Page[TaskResponse](
+        total=total,
+        page=page.page,
+        page_size=page.page_size,
+        items=[_to_response(task) for task in items],
+    )
+
+
+@router.get("/{task_id}", response_model=TaskResponse, summary="任务详情")
+async def get_task(task_id: str, user: CurrentUserDep, session: SessionDep) -> TaskResponse:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_readable(task, user, ProjectService(session))
+    return _to_response(task)
+
+
+@router.post("/{task_id}/start", response_model=TaskResponse, summary="启动任务")
+async def start_task(task_id: str, user: CurrentUserDep, session: SessionDep) -> TaskResponse:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_actor(task, user, ProjectService(session))
+    started = await service.start(task_id, actor_type="user", actor_id=user.external_id)
+    await session.commit()
+    return _to_response(started)
+
+
+@router.post("/{task_id}/cancel", response_model=TaskResponse, summary="取消任务")
+async def cancel_task(
+    task_id: str,
+    payload: TaskCancelRequest,
+    user: CurrentUserDep,
+    session: SessionDep,
+) -> TaskResponse:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_actor(task, user, ProjectService(session))
+    cancelled = await service.cancel(
+        task_id, actor_type="user", actor_id=user.external_id, reason=payload.reason
+    )
+    await session.commit()
+    return _to_response(cancelled)
+
+
+@router.post("/{task_id}/resume", response_model=TaskResponse, summary="补充信息后恢复任务")
+async def resume_task(
+    task_id: str,
+    payload: TaskResumeRequest,
+    user: CurrentUserDep,
+    session: SessionDep,
+) -> TaskResponse:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_actor(task, user, ProjectService(session))
+    resumed = await service.resume(
+        task_id, actor_type="user", actor_id=user.external_id, supplement=payload.supplement
+    )
+    await session.commit()
+    return _to_response(resumed)
+
+
+@router.get("/{task_id}/events", response_model=list[TaskEventResponse], summary="任务事件")
+async def list_task_events(
+    task_id: str,
+    user: CurrentUserDep,
+    session: SessionDep,
+    after_id: Annotated[int | None, Query(ge=0, description="只返回该事件 ID 之后的事件")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> list[TaskEventResponse]:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_readable(task, user, ProjectService(session))
+    events = await service.list_events(task_id, after_id=after_id, limit=limit)
+    return [_to_event_response(event) for event in events]
+
+
+@router.get("/{task_id}/runs", response_model=list[AgentRunResponse], summary="Agent 执行记录列表")
+async def list_task_runs(
+    task_id: str, user: CurrentUserDep, session: SessionDep
+) -> list[AgentRunResponse]:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_readable(task, user, ProjectService(session))
+    runs = await service.list_runs(task_id)
+    return [_to_run_response(run) for run in runs]
+
+
+@router.get(
+    "/{task_id}/runs/{run_id}", response_model=AgentRunResponse, summary="Agent 执行记录详情"
+)
+async def get_task_run(
+    task_id: str, run_id: uuid.UUID, user: CurrentUserDep, session: SessionDep
+) -> AgentRunResponse:
+    service = TaskService(session)
+    task = await service.get(task_id)
+    await _ensure_readable(task, user, ProjectService(session))
+    return _to_run_response(await service.get_run(task_id, run_id))
 
 
 @router.get("/{task_id}/context", summary="任务上下文快照")
 async def get_task_context(task_id: str) -> None:
-    raise NotImplementedYetError("任务上下文（P1-10）")
+    raise NotImplementedYetError("任务上下文（P2-8）")
 
 
 @router.get("/{task_id}/report", summary="研发分析报告")

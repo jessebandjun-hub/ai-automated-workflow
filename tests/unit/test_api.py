@@ -49,11 +49,21 @@ def test_invalid_token_is_rejected() -> None:
 
 
 def test_skeleton_route_returns_not_implemented() -> None:
-    response = client.get("/api/v1/tasks", headers=auth_header())
+    # 任务管理已实现（P2-1），仍属后续阶段的端点继续返回 501
+    response = client.get("/api/v1/tasks/TASK-1001/report", headers=auth_header())
     assert response.status_code == 501
     body = response.json()["error"]
     assert body["code"] == "NOT_IMPLEMENTED"
     assert body["request_id"]
+
+
+def test_models_endpoint_lists_catalog() -> None:
+    response = client.get("/api/v1/models", headers=auth_header())
+    assert response.status_code == 200
+    models = response.json()
+    assert models, "模型目录不应为空"
+    # Q-03 未确认前全部条目保持未启用，路由不会发起外部调用
+    assert all(model["enabled"] is False for model in models)
 
 
 def test_current_user_endpoint() -> None:

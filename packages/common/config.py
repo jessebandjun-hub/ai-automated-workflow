@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     tool_rate_limit_per_minute: int = 120
     tool_max_result_bytes: int = 524_288
 
+    # 模型网关（P2）
+    model_config_file: str = "configs/models.yaml"
+    model_timeout_seconds: int = 60
+
     # 鉴权
     jwt_secret: str = Field(min_length=32, default="change-me-in-production-0000000000")
     jwt_algorithm: str = "HS256"

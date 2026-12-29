@@ -1,0 +1,36 @@
+# 模型目录与档位（docs/01 第 9 节）。
+# Q-03（模型部署方式与可用模型清单）未确认前全部 enabled: false：
+# 路由找不到可用模型时返回 MODEL_UNAVAILABLE，不会发起任何外部调用。
+# 确认后把对应条目改为 enabled: true，并按实际单价与本地/云端属性调整。
+models:
+  - name: qwen2.5-coder:14b
+    provider: ollama
+    tier: light
+    local: true
+    enabled: false
+    price_prompt_per_1k: "0"
+    price_completion_per_1k: "0"
+
+  - name: qwen2.5-coder:32b
+    provider: ollama
+    tier: medium
+    local: true
+    enabled: false
+    price_prompt_per_1k: "0"
+    price_completion_per_1k: "0"
+
+  - name: gpt-4o
+    provider: openai
+    tier: high
+    local: false
+    enabled: false
+    price_prompt_per_1k: "0.0025"
+    price_completion_per_1k: "0.01"
+
+  - name: claude-sonnet-4
+    provider: anthropic
+    tier: review
+    local: false
+    enabled: false
+    price_prompt_per_1k: "0.003"
+    price_completion_per_1k: "0.015"
