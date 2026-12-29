@@ -1,0 +1,67 @@
+"""全局配置。启动时校验必填项，缺失即失败。"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+EnvName = Literal["local", "staging", "prod"]
+LogFormat = Literal["json", "console"]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="EDA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    env: EnvName = "local"
+    log_level: str = "INFO"
+    log_format: LogFormat = "json"
+
+    # 数据库
+    db_dsn: str = "postgresql+asyncpg://dev_agent:dev_agent@localhost:5432/dev_agent"
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_echo: bool = False
+
+    # Redis / Qdrant
+    redis_url: str = "redis://localhost:6379/0"
+    qdrant_url: str = "http://localhost:6333"
+
+    # 鉴权
+    jwt_secret: str = Field(min_length=32, default="change-me-in-production-0000000000")
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 480
+    auth_dev_mode: bool = False
+
+    # 平台策略：一期默认关闭写能力
+    policy_allow_write: bool = False
+    policy_allow_merge: bool = False
+    policy_allow_deploy: bool = False
+
+    # 可观测
+    metrics_enabled: bool = True
+    audit_enabled: bool = True
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def _reject_default_secret_in_prod(cls, value: str, info: ValidationInfo) -> str:
+        env = info.data.get("env")
+        if env == "prod" and value.startswith("change-me"):
+            raise ValueError("生产环境禁止使用默认 JWT 密钥")
+        return value
+
+    @property
+    def is_prod(self) -> bool:
+        return self.env == "prod"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

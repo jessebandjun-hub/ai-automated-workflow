@@ -1,0 +1,91 @@
+stages: [lint, test, security, build]
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  UV_CACHE_DIR: "$CI_PROJECT_DIR/.cache/uv"
+  NPM_CONFIG_CACHE: "$CI_PROJECT_DIR/.cache/npm"
+
+default:
+  image: python:3.11-slim
+  before_script:
+    - pip install --no-cache-dir uv
+    - uv sync --frozen --group dev
+
+.python-job:
+  cache:
+    key: uv-$CI_COMMIT_REF_SLUG
+    paths: [.cache/uv, .venv]
+
+ruff:
+  stage: lint
+  extends: .python-job
+  script:
+    - uv run ruff check .
+    - uv run ruff format --check .
+
+mypy:
+  stage: lint
+  extends: .python-job
+  script:
+    - uv run mypy
+
+pytest:
+  stage: test
+  extends: .python-job
+  services:
+    - name: postgres:16.4
+      alias: postgres
+    - name: redis:7.2-alpine
+      alias: redis
+  variables:
+    EDA_DB_DSN: postgresql+asyncpg://dev_agent:dev_agent@postgres:5432/dev_agent
+    EDA_REDIS_URL: redis://redis:6379/0
+  script:
+    - uv run alembic upgrade head
+    - uv run alembic downgrade base
+    - uv run alembic upgrade head
+    - uv run pytest --cov=packages --cov=services --cov=apps --cov-report=term-missing
+
+frontend:
+  stage: lint
+  image: node:22-alpine
+  cache:
+    key: npm-$CI_COMMIT_REF_SLUG
+    paths: [.cache/npm]
+  before_script:
+    - cd apps/web
+    - npm ci
+  script:
+    - npm run lint
+    - npm run type-check
+
+dependency-scan:
+  stage: security
+  extends: .python-job
+  script:
+    - uv run pip install --quiet pip-audit
+    - uv run pip-audit --strict
+  allow_failure: true
+
+secret-scan:
+  stage: security
+  image: python:3.11-slim
+  before_script:
+    - pip install --no-cache-dir detect-secrets
+  script:
+    - detect-secrets scan --all-files
+  allow_failure: true
+
+build-images:
+  stage: build
+  image: docker:27.3.1
+  services: [docker:27.3.1-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: /certs
+  script:
+    - docker build -f docker/api.Dockerfile -t "$CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA" .
+    - docker build -f docker/worker.Dockerfile -t "$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA"
+    - docker push "$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
