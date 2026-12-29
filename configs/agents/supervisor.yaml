@@ -1,0 +1,4 @@
+agent: supervisor
+# Supervisor 不持有业务工具，只读任务状态（docs/02 第 1.1 节）
+tools: []
+model_tier: medium

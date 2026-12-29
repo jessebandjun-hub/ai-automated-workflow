@@ -1,0 +1,9 @@
+agent: project
+tools:
+  - project_list
+  - project_info
+  - document_search
+limits:
+  max_tool_calls_per_run: 20
+  max_result_bytes_total: 2MB
+model_tier: medium

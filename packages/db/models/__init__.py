@@ -3,6 +3,7 @@
 from packages.db.models.agent import AgentRun, Solution
 from packages.db.models.approval import Approval
 from packages.db.models.audit import AuditLog
+from packages.db.models.context import ProjectConfigVersion, ProjectIndex, ProjectSymbol
 from packages.db.models.execution import CodeChange, Deployment, TestResult
 from packages.db.models.project import Project, ProjectDoc, ProjectMember
 from packages.db.models.task import Task, TaskContext, TaskEvent
@@ -15,8 +16,11 @@ __all__ = [
     "CodeChange",
     "Deployment",
     "Project",
+    "ProjectConfigVersion",
     "ProjectDoc",
+    "ProjectIndex",
     "ProjectMember",
+    "ProjectSymbol",
     "Solution",
     "Task",
     "TaskContext",

@@ -1,0 +1,11 @@
+agent: analysis
+tools:
+  - code_search
+  - symbol_search
+  - git_log
+  - git_diff
+  - document_search
+limits:
+  max_tool_calls_per_run: 40
+  max_result_bytes_total: 4MB
+model_tier: high

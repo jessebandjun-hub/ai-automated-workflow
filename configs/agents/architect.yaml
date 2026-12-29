@@ -1,0 +1,10 @@
+agent: architect
+tools:
+  - document_search
+  - code_search
+  - symbol_search
+  - git_log
+limits:
+  max_tool_calls_per_run: 30
+  max_result_bytes_total: 4MB
+model_tier: high

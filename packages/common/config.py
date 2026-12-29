@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 EnvName = Literal["local", "staging", "prod"]
@@ -33,6 +33,29 @@ class Settings(BaseSettings):
     # Redis / Qdrant
     redis_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: SecretStr = SecretStr("")
+
+    # 上下文引擎（P1）
+    repo_cache_dir: str = "cache/git"
+    project_mirror_dir: str = "projects"
+    agent_config_dir: str = "configs/agents"
+    ripgrep_bin: str = "rg"
+    git_bin: str = "git"
+    git_username: str = "oauth2"
+    git_token: SecretStr = SecretStr("")
+    gitlab_url: str = ""
+    gitlab_token: SecretStr = SecretStr("")
+    index_max_file_bytes: int = 1_048_576
+    index_batch_size: int = 32
+
+    # 向量化（未配置模型时向量检索降级为仅关键词）
+    embedding_model: str = ""
+    embedding_dim: int = 1536
+
+    # 上下文快照与工具网关
+    snapshot_ttl_hours: int = 72
+    tool_rate_limit_per_minute: int = 120
+    tool_max_result_bytes: int = 524_288
 
     # 鉴权
     jwt_secret: str = Field(min_length=32, default="change-me-in-production-0000000000")
