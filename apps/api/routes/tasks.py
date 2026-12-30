@@ -9,12 +9,13 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import CurrentUserDep, get_current_user
 from packages.common.errors import NotImplementedYetError, PermissionDeniedError
-from packages.db.session import get_session
+from packages.db.session import get_session, get_session_factory
 from packages.permissions import (
     PlatformRole,
     ProjectRole,
@@ -33,6 +34,7 @@ from packages.schemas import (
     TaskResumeRequest,
 )
 from services.project.service import ProjectService
+from services.task.events import SSE_MEDIA_TYPE, SqlTaskEventSource, stream_task_events
 from services.task.service import AgentRunInfo, TaskEventInfo, TaskInfo, TaskService
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -241,17 +243,33 @@ async def resume_task(
     return _to_response(resumed)
 
 
-@router.get("/{task_id}/events", response_model=list[TaskEventResponse], summary="任务事件")
+@router.get("/{task_id}/events", response_model=None, summary="任务事件（SSE 或分页）")
 async def list_task_events(
     task_id: str,
     user: CurrentUserDep,
     session: SessionDep,
+    accept: Annotated[str | None, Header()] = None,
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     after_id: Annotated[int | None, Query(ge=0, description="只返回该事件 ID 之后的事件")] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
-) -> list[TaskEventResponse]:
+) -> Response | list[TaskEventResponse]:
+    """Accept: text/event-stream 时推送 SSE（支持 Last-Event-ID 续订），否则分页返回。"""
     service = TaskService(session)
     task = await service.get(task_id)
     await _ensure_readable(task, user, ProjectService(session))
+
+    if accept is not None and SSE_MEDIA_TYPE in accept:
+        start = after_id
+        if start is None and last_event_id is not None and last_event_id.isdigit():
+            start = int(last_event_id)
+        return StreamingResponse(
+            stream_task_events(
+                SqlTaskEventSource(get_session_factory()), task_ref=task_id, after_id=start
+            ),
+            media_type=SSE_MEDIA_TYPE,
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     events = await service.list_events(task_id, after_id=after_id, limit=limit)
     return [_to_event_response(event) for event in events]
 
