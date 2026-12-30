@@ -60,6 +60,7 @@ class ProjectInfo:
     config_version: int
     config_status: str
     status: str
+    created_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,7 @@ def _to_info(row: Project) -> ProjectInfo:
         config_version=row.config_version,
         config_status=row.config_status,
         status=row.status,
+        created_by=row.created_by,
     )
 
 
@@ -190,10 +192,16 @@ class ProjectService:
         """项目列表：平台管理员看全部，其余用户只看自己参与的项目。"""
         statement = select(Project).order_by(Project.project_key)
         if not is_platform_admin:
+            # 成员可见，提交注册者也可在审核前看到自己的申请
             statement = (
-                statement.join(ProjectMember, ProjectMember.project_id == Project.id)
-                .join(User, User.id == ProjectMember.user_id)
-                .where(User.external_id == external_id)
+                statement.outerjoin(ProjectMember, ProjectMember.project_id == Project.id)
+                .outerjoin(User, User.id == ProjectMember.user_id)
+                .where(
+                    or_(
+                        User.external_id == external_id,
+                        Project.created_by == external_id,
+                    )
+                )
             )
         if status:
             statement = statement.where(
@@ -249,6 +257,24 @@ class ProjectService:
             except ValueError:
                 continue
         return roles
+
+    async def roles_by_project_key(self, *, external_id: str) -> dict[str, set[ProjectRole]]:
+        """用户在全部可见项目中的角色，按 project_key 索引（列表页一次性查询）。"""
+        rows = (
+            await self._session.execute(
+                select(Project.project_key, ProjectMember.role)
+                .join(ProjectMember, ProjectMember.project_id == Project.id)
+                .join(User, User.id == ProjectMember.user_id)
+                .where(User.external_id == external_id)
+            )
+        ).all()
+        result: dict[str, set[ProjectRole]] = {}
+        for project_key, role in rows:
+            try:
+                result.setdefault(project_key, set()).add(ProjectRole(role))
+            except ValueError:
+                continue
+        return result
 
     # ------------------------------------------------------------------ 注册与更新
     async def register(self, *, raw_yaml: str, submitted_by: str) -> ProjectInfo:

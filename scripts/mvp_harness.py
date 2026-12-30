@@ -55,7 +55,6 @@ def _git(repo: Path, *args: str) -> None:
         cwd=str(repo),
         check=True,
         capture_output=True,
-        text=True,
     )
 
 
@@ -392,7 +391,7 @@ def build_harness(
     tasks = InMemoryTaskRepository({project.project_key: project})
     solutions = InMemorySolutionRepository()
     approvals = InMemoryApprovalRepository()
-    approval_service = ApprovalService(approvals=approvals, tasks=tasks)
+    approval_service = ApprovalService(approvals=approvals, tasks=tasks, solutions=solutions)
     loop = AnalysisLoop(
         AnalysisLoopDependencies(
             tasks=tasks,

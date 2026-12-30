@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,6 +15,7 @@ from services.context.snapshot import (
     build_snapshot,
     make_snapshot_id,
     snapshot_uuid,
+    verify_index_versions,
     verify_snapshot,
 )
 from services.context.store import DocumentRecord, IndexRecord
@@ -154,6 +156,24 @@ async def test_verify_snapshot_detects_expiry() -> None:
     )
     assert validation.valid is False
     assert validation.reason == REASON_EXPIRED
+
+
+async def test_verify_index_versions_detects_reindex() -> None:
+    snapshot = await build_snapshot(
+        git=FakeGit(), store=FakeStore(), project_id=PROJECT_ID, branch="develop"
+    )
+    assert await verify_index_versions(snapshot, store=FakeStore()) is True
+
+    class ReindexedStore(FakeStore):
+        async def latest_index(
+            self, *, project_id: uuid.UUID, index_type: str
+        ) -> IndexRecord | None:
+            record = await super().latest_index(project_id=project_id, index_type=index_type)
+            if record is None or index_type != "document":
+                return record
+            return replace(record, version=f"{record.version}_r2")
+
+    assert await verify_index_versions(snapshot, store=ReindexedStore()) is False
 
 
 @pytest.mark.parametrize("missing_branch", [False, True])

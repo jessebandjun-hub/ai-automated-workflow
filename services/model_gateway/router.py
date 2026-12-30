@@ -55,6 +55,7 @@ STAGE_TIERS: dict[str, ModelTier] = {
     "retrieval_summarize": ModelTier.MEDIUM,
     "evidence_summarize": ModelTier.MEDIUM,
     "analyze": ModelTier.HIGH,
+    "analyzing": ModelTier.HIGH,
     "design": ModelTier.HIGH,
     "code_review": ModelTier.REVIEW,
 }

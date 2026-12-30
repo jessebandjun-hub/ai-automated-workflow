@@ -12,9 +12,11 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from services.task.service import TaskEventInfo, TaskService
+from packages.db.models.task import Task, TaskEvent
+from services.task.service import TaskEventInfo, _to_event
 from services.task.state_machine import TERMINAL_STATUSES, parse_status
 
 SSE_MEDIA_TYPE = "text/event-stream"
@@ -28,29 +30,34 @@ HEARTBEAT_FRAME = ": ping\n\n"
 class TaskEventSource(Protocol):
     """事件源：任务状态与增量事件。"""
 
-    async def get_status(self, task_ref: str) -> str: ...
-
-    async def list_events(
+    async def poll(
         self, task_ref: str, *, after_id: int | None, limit: int
-    ) -> list[TaskEventInfo]: ...
+    ) -> tuple[str, list[TaskEventInfo]]: ...
 
 
 class SqlTaskEventSource:
-    """基于 task_events 的事件源；每次轮询新建会话，避免跨响应复用请求会话。"""
+    """以已鉴权的 task_no 查询 task_events，每次轮询只执行一个 SQL。"""
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
-    async def get_status(self, task_ref: str) -> str:
-        async with self._session_factory() as session:
-            task = await TaskService(session).get(task_ref)
-            return task.status
-
-    async def list_events(
+    async def poll(
         self, task_ref: str, *, after_id: int | None, limit: int
-    ) -> list[TaskEventInfo]:
+    ) -> tuple[str, list[TaskEventInfo]]:
+        # 状态与增量事件来自同一数据库快照；无新事件也会返回任务状态。
+        predicate = and_(TaskEvent.task_id == Task.id, TaskEvent.id > (after_id or 0))
+        statement = (
+            select(Task.status, TaskEvent)
+            .outerjoin(TaskEvent, predicate)
+            .where(Task.task_no == task_ref)
+            .order_by(TaskEvent.id)
+            .limit(limit)
+        )
         async with self._session_factory() as session:
-            return await TaskService(session).list_events(task_ref, after_id=after_id, limit=limit)
+            rows = (await session.execute(statement)).all()
+            if not rows:
+                return "cancelled", []
+            return rows[0][0], [_to_event(event) for _, event in rows if event is not None]
 
 
 def format_sse(event: TaskEventInfo) -> str:
@@ -87,8 +94,7 @@ async def stream_task_events(
     last_beat = time.monotonic()
 
     while time.monotonic() < deadline:
-        status = await source.get_status(task_ref)
-        events = await source.list_events(task_ref, after_id=last_id, limit=EVENT_BATCH_SIZE)
+        status, events = await source.poll(task_ref, after_id=last_id, limit=EVENT_BATCH_SIZE)
         for event in events:
             yield format_sse(event)
             last_id = event.id

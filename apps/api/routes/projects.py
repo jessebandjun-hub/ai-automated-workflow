@@ -7,15 +7,16 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import CurrentUserDep, SettingsDep, get_current_user
-from packages.common.config import Settings, get_settings
 from packages.common.errors import PermissionDeniedError, StateConflictError
-from packages.db.session import get_session, get_session_factory
+from packages.db.models.context import ProjectIndex
+from packages.db.session import get_session
 from packages.permissions import (
     PlatformRole,
     ProjectRole,
@@ -37,10 +38,9 @@ from packages.schemas import (
     ProjectUpdateRequest,
     SyncResponse,
 )
-from services.context.factory import build_git, build_indexer
+from services.context.factory import build_git
+from services.context.locking import claim_project
 from services.context.store import INDEX_TYPES, IndexRecord, SqlContextStore
-from services.observability import get_logger
-from services.project.ignore_rules import build_path_rules
 from services.project.service import (
     CONFIG_STATUS_ACTIVE,
     PROJECT_STATUS_ACTIVE,
@@ -49,8 +49,6 @@ from services.project.service import (
     ProjectInfo,
     ProjectService,
 )
-
-logger = get_logger("apps.api.routes.projects")
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -61,7 +59,12 @@ def _is_platform_admin(user: CurrentUser) -> bool:
     return user.platform_role == str(PlatformRole.PLATFORM_ADMIN)
 
 
-def _to_response(project: ProjectInfo, *, pending_version: int | None = None) -> ProjectResponse:
+def _to_response(
+    project: ProjectInfo,
+    *,
+    pending_version: int | None = None,
+    roles: Iterable[str] = (),
+) -> ProjectResponse:
     return ProjectResponse(
         project_id=project.project_key,
         name=project.name,
@@ -80,7 +83,15 @@ def _to_response(project: ProjectInfo, *, pending_version: int | None = None) ->
         config_status=project.config_status,
         status=project.status,
         pending_version=pending_version,
+        roles=sorted(roles),
     )
+
+
+async def _roles_for(service: ProjectService, user: CurrentUser, project_key: str) -> list[str]:
+    if _is_platform_admin(user):
+        return []
+    roles = await service.roles_for(project_key=project_key, external_id=user.external_id)
+    return sorted(str(role) for role in roles)
 
 
 def _to_version_response(version: ConfigVersionInfo) -> ConfigVersionResponse:
@@ -130,16 +141,28 @@ async def _ensure_project_access(
     project_key: str,
     *allowed: ProjectRole,
 ) -> None:
-    """平台管理员放行；其余用户必须是项目成员，且持有允许的角色之一。"""
+    """平台管理员放行；其余用户必须是项目成员，且持有允许的角色之一。
+
+    提交注册者在项目配置尚未生效前视为维护者：可以查看、修订并重新提交待审核配置，
+    避免首版配置被驳回后无法再提交。
+    """
     if _is_platform_admin(user):
         return
     roles = await service.roles_for(project_key=project_key, external_id=user.external_id)
-    if not roles:
-        raise PermissionDeniedError(
-            "不是该项目成员", details={"project_id": project_key, "layer": "project_member"}
-        )
+    if roles:
+        if allowed:
+            ensure_project_role(roles, *allowed)
+        return
+    project = await service.get_project(project_key)
+    if project.created_by == user.external_id and (
+        not allowed or project.config_status != CONFIG_STATUS_ACTIVE
+    ):
+        return
     if allowed:
         ensure_project_role(roles, *allowed)
+    raise PermissionDeniedError(
+        "不是该项目成员", details={"project_id": project_key, "layer": "project_member"}
+    )
 
 
 async def _ensure_effective(project: ProjectInfo) -> None:
@@ -165,39 +188,29 @@ async def _latest_indexes(session: AsyncSession, project_id: uuid.UUID) -> dict[
     return latest
 
 
-async def _run_index(
-    *,
-    project: ProjectInfo,
-    branch: str,
-    commit: str,
-    full: bool,
-) -> None:
-    """后台执行索引：独立会话，失败只记日志，索引版本与状态由索引器落库。"""
-    settings: Settings = get_settings()
-    async with get_session_factory()() as session:
-        git = build_git(project, settings)
-        indexer = build_indexer(session=session, settings=settings, git=git)
-        try:
-            await indexer.build(
-                project_id=project.id,
-                branch=branch,
-                commit=commit,
-                rules=build_path_rules(project.context_config),
-                full=full,
-            )
-            await session.commit()
-        except Exception as exc:
-            await session.rollback()
-            logger.error(
-                "project_index_failed",
-                project_id=project.project_key,
-                branch=branch,
-                commit=commit,
-                full=full,
-                error=repr(exc),
-            )
-        finally:
-            await git.aclose()
+async def _queue_index(
+    session: AsyncSession, project: ProjectInfo, commit: str, *, full: bool
+) -> str:
+    """使用独立的 sync 类型保存任务，不覆盖四类索引的成功版本。"""
+    store = SqlContextStore(session)
+    if not await claim_project(session, project.id):
+        raise StateConflictError("项目正被处理，请稍后重试")
+    previous = await store.latest_index(project_id=project.id, index_type="sync")
+    if previous and previous.status == "running":
+        raise StateConflictError("项目索引正在运行，请稍后重试")
+    job = await store.begin_index(
+        project_id=project.id,
+        index_type="sync",
+        version=f"sync_{uuid.uuid4().hex}",
+        branch=project.default_branch,
+        commit_sha=commit,
+        attempt=1,
+    )
+    row = await session.get(ProjectIndex, job.id)
+    assert row is not None
+    row.stats = {"full": full, "config_version": project.config_version}
+    await session.commit()
+    return job.version
 
 
 @router.post("", response_model=ProjectResponse, summary="注册项目")
@@ -213,14 +226,18 @@ async def create_project(
     service = ProjectService(session)
     project = await service.register(raw_yaml=payload.project_yaml, submitted_by=user.external_id)
     await session.commit()
-    return _to_response(project, pending_version=project.config_version)
+    return _to_response(
+        project,
+        pending_version=project.config_version,
+        roles=await _roles_for(service, user, project.project_key),
+    )
 
 
 @router.get("", response_model=Page[ProjectResponse], summary="项目列表")
 async def list_projects(
     user: CurrentUserDep,
     session: SessionDep,
-    page: Annotated[PageParams, Query()],
+    page: Annotated[PageParams, Depends()],
     status: Annotated[str | None, Query(description="按 status 或 config_status 过滤")] = None,
     keyword: Annotated[str | None, Query(max_length=128)] = None,
 ) -> Page[ProjectResponse]:
@@ -232,7 +249,18 @@ async def list_projects(
         status=status,
         keyword=keyword,
     )
-    items = [_to_response(project) for project in projects]
+    roles_by_key: dict[str, set[ProjectRole]] = (
+        {}
+        if _is_platform_admin(user)
+        else await service.roles_by_project_key(external_id=user.external_id)
+    )
+    items = [
+        _to_response(
+            project,
+            roles=sorted(str(role) for role in roles_by_key.get(project.project_key, set())),
+        )
+        for project in projects
+    ]
     return Page[ProjectResponse](
         total=len(items),
         page=page.page,
@@ -249,7 +277,11 @@ async def get_project(
     await _ensure_project_access(service, user, project_id)
     project = await service.get_project(project_id)
     pending = await service.pending_version(project_id)
-    return _to_response(project, pending_version=pending.version if pending else None)
+    return _to_response(
+        project,
+        pending_version=pending.version if pending else None,
+        roles=await _roles_for(service, user, project_id),
+    )
 
 
 @router.put("/{project_id}", response_model=ConfigVersionResponse, summary="更新项目配置")
@@ -287,7 +319,7 @@ async def review_project(
         comment=payload.comment,
     )
     await session.commit()
-    return _to_response(project)
+    return _to_response(project, roles=await _roles_for(service, user, project_id))
 
 
 @router.post("/{project_id}/sync", response_model=SyncResponse, summary="触发 Git 同步与索引更新")
@@ -296,7 +328,6 @@ async def sync_project(
     user: CurrentUserDep,
     session: SessionDep,
     settings: SettingsDep,
-    background: BackgroundTasks,
 ) -> SyncResponse:
     """同步远端并按变更文件增量更新索引；索引在后台执行，状态见 /context。"""
     service = ProjectService(session)
@@ -322,10 +353,10 @@ async def sync_project(
     finally:
         await git.aclose()
 
-    background.add_task(_run_index, project=project, branch=branch, commit=commit, full=False)
+    sync_id = await _queue_index(session, project, commit, full=False)
     return SyncResponse(
         project_id=project.project_key,
-        sync_id=f"sync_{uuid.uuid4().hex[:12]}",
+        sync_id=sync_id,
         branch=branch,
         commit=commit,
         full=base is None,
@@ -347,7 +378,9 @@ async def get_project_context(
     latest = await _latest_indexes(session, project.id)
     documents = await store.list_documents(project_id=project.id)
     finished = [record.finished_at for record in latest.values() if record.finished_at]
+    sync = await store.latest_index(project_id=project.id, index_type="sync")
     return ContextStatusResponse(
+        sync={"id": sync.version, "status": sync.status} if sync else None,
         project_id=project.project_key,
         branch=project.default_branch,
         indexes=[
@@ -368,7 +401,6 @@ async def reindex_project(
     user: CurrentUserDep,
     session: SessionDep,
     settings: SettingsDep,
-    background: BackgroundTasks,
 ) -> SyncResponse:
     service = ProjectService(session)
     await _ensure_project_access(service, user, project_id, ProjectRole.MAINTAINER)
@@ -392,10 +424,10 @@ async def reindex_project(
     finally:
         await git.aclose()
 
-    background.add_task(_run_index, project=project, branch=branch, commit=commit, full=True)
+    sync_id = await _queue_index(session, project, commit, full=True)
     return SyncResponse(
         project_id=project.project_key,
-        sync_id=f"sync_{uuid.uuid4().hex[:12]}",
+        sync_id=sync_id,
         branch=branch,
         commit=commit,
         full=True,

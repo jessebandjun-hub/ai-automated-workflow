@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -120,6 +120,8 @@ class SqlAgentRunStore:
         )
         self._session.add(row)
         await self._session.flush()
+        # 当前阶段最多产生一次 Agent Run，保存点回滚时仍能保留已计费用量。
+        self._session.info["stage_run"] = row
         return row.id
 
     async def finish(
@@ -176,6 +178,7 @@ class AgentRunner:
         snapshot_id: uuid.UUID | None = None,
         privacy_level: str = "standard",
         budget: TaskBudget | None = None,
+        tool_calls: int = 0,
     ) -> AgentResult:
         prompt = build_system_prompt(spec.name, self._prompt_directory)
         run_id = await self._store.begin(
@@ -209,6 +212,8 @@ class AgentRunner:
                     )
                 )
                 records.extend(response.records)
+                if budget is not None:
+                    budget = replace(budget, token_used=budget.token_used + response.usage.total)
                 try:
                     output = self._parse_output(spec, response.content)
                 except ValueError as exc:
@@ -236,6 +241,7 @@ class AgentRunner:
                     model_provider=response.model.provider,
                     output=output.model_dump(mode="json"),
                     token_usage=usage,
+                    tool_calls=tool_calls,
                 )
                 return AgentResult(
                     run_id=run_id,
@@ -250,6 +256,7 @@ class AgentRunner:
                 run_id,
                 status=RUN_STATUS_FAILED,
                 token_usage=aggregate_usage(records),
+                tool_calls=tool_calls,
                 error_code=exc.code,
                 error_message=exc.message,
             )
@@ -259,8 +266,9 @@ class AgentRunner:
                 run_id,
                 status=RUN_STATUS_FAILED,
                 token_usage=aggregate_usage(records),
+                tool_calls=tool_calls,
                 error_code="INTERNAL_ERROR",
-                error_message=repr(exc),
+                error_message=type(exc).__name__,
             )
             raise
 

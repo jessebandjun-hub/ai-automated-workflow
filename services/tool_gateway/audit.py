@@ -89,4 +89,6 @@ class SqlAuditSink:
         )
         self._session.add(row)
         await self._session.flush()
+        # 失败阶段回滚保存点后，调度器据此恢复已产生的工具审计记录。
+        self._session.info.setdefault("stage_audits", []).append(row)
         return str(row.id)

@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import CurrentUserDep, get_current_user
-from packages.common.errors import NotImplementedYetError, PermissionDeniedError
+from packages.common.errors import NotFoundError, PermissionDeniedError, StateConflictError
 from packages.db.session import get_session, get_session_factory
 from packages.permissions import (
     PlatformRole,
@@ -33,6 +33,7 @@ from packages.schemas import (
     TaskResponse,
     TaskResumeRequest,
 )
+from services.context.snapshot import SqlSnapshotStore, snapshot_from_row
 from services.project.service import ProjectService
 from services.task.events import SSE_MEDIA_TYPE, SqlTaskEventSource, stream_task_events
 from services.task.service import AgentRunInfo, TaskEventInfo, TaskInfo, TaskService
@@ -46,7 +47,7 @@ def _is_platform_admin(user: CurrentUser) -> bool:
     return user.platform_role == str(PlatformRole.PLATFORM_ADMIN)
 
 
-def _to_response(task: TaskInfo) -> TaskResponse:
+def _to_response(task: TaskInfo, *, can_operate: bool = False) -> TaskResponse:
     return TaskResponse(
         task_id=task.id,
         task_no=task.task_no,
@@ -71,6 +72,7 @@ def _to_response(task: TaskInfo) -> TaskResponse:
         created_at=task.created_at,
         updated_at=task.updated_at,
         completed_at=task.completed_at,
+        can_operate=can_operate,
     )
 
 
@@ -140,6 +142,14 @@ async def _ensure_actor(task: TaskInfo, user: CurrentUser, projects: ProjectServ
     )
 
 
+def _can_operate(task: TaskInfo, user: CurrentUser, roles: set[ProjectRole]) -> bool:
+    return (
+        _is_platform_admin(user)
+        or task.creator_external_id == user.external_id
+        or ProjectRole.MAINTAINER in roles
+    )
+
+
 @router.post("", response_model=TaskResponse, summary="创建任务")
 async def create_task(
     payload: TaskCreateRequest, user: CurrentUserDep, session: SessionDep
@@ -147,6 +157,11 @@ async def create_task(
     ensure_platform_role(
         PlatformRole(user.platform_role), PlatformRole.PLATFORM_ADMIN, PlatformRole.DEVELOPER
     )
+    if payload.project_key and not _is_platform_admin(user):
+        roles = await ProjectService(session).roles_for(
+            project_key=payload.project_key, external_id=user.external_id
+        )
+        ensure_project_role(roles, ProjectRole.MAINTAINER, ProjectRole.DEVELOPER)
     task = await TaskService(session).create(
         project_key=payload.project_key,
         title=payload.title,
@@ -162,14 +177,14 @@ async def create_task(
         creator_role=user.platform_role,
     )
     await session.commit()
-    return _to_response(task)
+    return _to_response(task, can_operate=True)
 
 
 @router.get("", response_model=Page[TaskResponse], summary="任务列表")
 async def list_tasks(
     user: CurrentUserDep,
     session: SessionDep,
-    page: Annotated[PageParams, Query()],
+    page: Annotated[PageParams, Depends()],
     project_key: Annotated[str | None, Query(max_length=64)] = None,
     status: Annotated[str | None, Query(max_length=32)] = None,
     creator: Annotated[str | None, Query(max_length=128, description="创建人 external_id")] = None,
@@ -183,20 +198,39 @@ async def list_tasks(
         limit=page.page_size,
         offset=page.offset,
     )
+    roles_by_key: dict[str, set[ProjectRole]] = (
+        {}
+        if _is_platform_admin(user)
+        else await ProjectService(session).roles_by_project_key(external_id=user.external_id)
+    )
     return Page[TaskResponse](
         total=total,
         page=page.page,
         page_size=page.page_size,
-        items=[_to_response(task) for task in items],
+        items=[
+            _to_response(
+                task,
+                can_operate=_can_operate(
+                    task, user, roles_by_key.get(task.project_key or "", set())
+                ),
+            )
+            for task in items
+        ],
     )
 
 
 @router.get("/{task_id}", response_model=TaskResponse, summary="任务详情")
 async def get_task(task_id: str, user: CurrentUserDep, session: SessionDep) -> TaskResponse:
     service = TaskService(session)
+    projects = ProjectService(session)
     task = await service.get(task_id)
-    await _ensure_readable(task, user, ProjectService(session))
-    return _to_response(task)
+    await _ensure_readable(task, user, projects)
+    roles: set[ProjectRole] = (
+        await projects.roles_for(project_key=task.project_key, external_id=user.external_id)
+        if task.project_key is not None
+        else set()
+    )
+    return _to_response(task, can_operate=_can_operate(task, user, roles))
 
 
 @router.post("/{task_id}/start", response_model=TaskResponse, summary="启动任务")
@@ -204,9 +238,11 @@ async def start_task(task_id: str, user: CurrentUserDep, session: SessionDep) ->
     service = TaskService(session)
     task = await service.get(task_id)
     await _ensure_actor(task, user, ProjectService(session))
+    if not task.project_key:
+        raise StateConflictError("请创建关联到已生效项目的任务后再启动")
     started = await service.start(task_id, actor_type="user", actor_id=user.external_id)
     await session.commit()
-    return _to_response(started)
+    return _to_response(started, can_operate=True)
 
 
 @router.post("/{task_id}/cancel", response_model=TaskResponse, summary="取消任务")
@@ -222,8 +258,42 @@ async def cancel_task(
     cancelled = await service.cancel(
         task_id, actor_type="user", actor_id=user.external_id, reason=payload.reason
     )
+    # 无论取消前读到的是什么状态，都关闭该任务残留的待审批单与待审批方案，
+    # 避免与 Worker 提交方案的并发窗口留下待审批记录。
+    from services.approval import (
+        DECISION_PENDING,
+        SOLUTION_STATUS_PENDING,
+        SqlApprovalRepository,
+        SqlSolutionRepository,
+    )
+
+    approvals = SqlApprovalRepository(session)
+    solutions = SqlSolutionRepository(session)
+    for approval in await approvals.list_for_task(cancelled.id):
+        if approval.decision != DECISION_PENDING:
+            continue
+        try:
+            await approvals.decide(
+                str(approval.id),
+                decision="cancelled",
+                approver_id=user.external_id,
+                comment=payload.reason,
+            )
+        except StateConflictError:
+            continue  # 审批人并发处理了该审批单，任务取消不受影响
+        if approval.solution_version is None:
+            continue
+        try:
+            solution = await solutions.get(cancelled.id, approval.solution_version)
+        except NotFoundError:
+            continue
+        if solution.status == SOLUTION_STATUS_PENDING:
+            try:
+                await solutions.set_status(solution, "cancelled")
+            except StateConflictError:
+                continue
     await session.commit()
-    return _to_response(cancelled)
+    return _to_response(cancelled, can_operate=True)
 
 
 @router.post("/{task_id}/resume", response_model=TaskResponse, summary="补充信息后恢复任务")
@@ -240,7 +310,7 @@ async def resume_task(
         task_id, actor_type="user", actor_id=user.external_id, supplement=payload.supplement
     )
     await session.commit()
-    return _to_response(resumed)
+    return _to_response(resumed, can_operate=True)
 
 
 @router.get("/{task_id}/events", response_model=None, summary="任务事件（SSE 或分页）")
@@ -262,9 +332,11 @@ async def list_task_events(
         start = after_id
         if start is None and last_event_id is not None and last_event_id.isdigit():
             start = int(last_event_id)
+        # 流式响应可能持续 15 分钟，不长期占用鉴权查询的连接。
+        await session.close()
         return StreamingResponse(
             stream_task_events(
-                SqlTaskEventSource(get_session_factory()), task_ref=task_id, after_id=start
+                SqlTaskEventSource(get_session_factory()), task_ref=task.task_no, after_id=start
             ),
             media_type=SSE_MEDIA_TYPE,
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -298,10 +370,26 @@ async def get_task_run(
 
 
 @router.get("/{task_id}/context", summary="任务上下文快照")
-async def get_task_context(task_id: str) -> None:
-    raise NotImplementedYetError("任务上下文（P2-8）")
+async def get_task_context(
+    task_id: str, user: CurrentUserDep, session: SessionDep
+) -> dict[str, object]:
+    task = await TaskService(session).get(task_id)
+    await _ensure_readable(task, user, ProjectService(session))
+    row = await SqlSnapshotStore(session).current(task.id, task.current_version, task.snapshot_id)
+    snapshot = snapshot_from_row(row) if row else None
+    if snapshot is None:
+        raise NotFoundError("尚无当前任务快照")
+    return snapshot.to_payload()
 
 
 @router.get("/{task_id}/report", summary="研发分析报告")
-async def get_task_report(task_id: str) -> None:
-    raise NotImplementedYetError("分析报告（P2-11）")
+async def get_task_report(
+    task_id: str, user: CurrentUserDep, session: SessionDep
+) -> dict[str, str]:
+    task = await TaskService(session).get(task_id)
+    await _ensure_readable(task, user, ProjectService(session))
+    row = await SqlSnapshotStore(session).current(task.id, task.current_version, task.snapshot_id)
+    report = row.payload.get("report") if row else None
+    if not isinstance(report, str):
+        raise NotFoundError("尚未生成分析报告")
+    return {"markdown": report}

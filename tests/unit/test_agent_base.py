@@ -14,6 +14,7 @@ from packages.prompts import build_system_prompt, load_prompt
 from packages.schemas.agent import AgentOutputBase
 from services.agents.base import AgentRunner, AgentSpec
 from services.agents.errors import AGENT_OUTPUT_INVALID, AgentOutputInvalidError
+from services.model_gateway.budget import TaskBudget
 from services.model_gateway.errors import MODEL_UNAVAILABLE, ModelUnavailableError
 from services.model_gateway.gateway import ModelRequest, ModelResponse
 from services.model_gateway.router import ModelSpec, ModelTier
@@ -133,9 +134,10 @@ async def test_runner_retries_on_format_error_then_succeeds(prompt_dir: Path) ->
     gateway = FakeGateway(["这不是 JSON", dump()])
     store = FakeStore()
     result = await AgentRunner(gateway=gateway, store=store, prompt_directory=prompt_dir).run(
-        spec=SPEC, task_id=TASK_ID, task_version=1, payload={}
+        spec=SPEC, task_id=TASK_ID, task_version=1, payload={}, budget=TaskBudget(100, 10)
     )
 
+    assert gateway.requests[1].budget == TaskBudget(100, 25)
     assert result.attempts == 2
     assert len(gateway.requests) == 2
     correction = gateway.requests[1].messages[-1]

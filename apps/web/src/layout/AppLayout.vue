@@ -9,15 +9,12 @@ const route = useRoute()
 const router = useRouter()
 
 const menus = [
-  { path: '/dashboard', title: '任务总览' },
-  { path: '/projects', title: '项目管理' },
-  { path: '/tasks', title: '任务列表' },
+  { path: '/tasks', title: '研发任务' },
   { path: '/approvals', title: '审批中心' },
-  { path: '/agents', title: 'Agent 管理' },
-  { path: '/analytics', title: '效能分析' },
+  { path: '/projects', title: '项目管理' },
 ]
 
-const activePath = computed(() => route.path)
+const activePath = computed(() => `/${route.path.split('/')[1]}`)
 const pageTitle = computed(() => String(route.meta.title ?? ''))
 
 onMounted(() => {
@@ -70,7 +67,7 @@ function handleLogout(): void {
         </div>
       </el-header>
       <el-main>
-        <RouterView />
+        <RouterView :key="route.path" />
       </el-main>
     </el-container>
   </el-container>
@@ -79,6 +76,17 @@ function handleLogout(): void {
 <style scoped>
 .layout {
   height: 100%;
+  --el-color-primary: #106956;
+  --el-color-primary-light-3: #278572;
+  --el-color-primary-light-9: #eef8f6;
+}
+
+@media (max-width: 760px) {
+  .layout { flex-direction: column; }
+  .layout .aside { width: 100%; flex-shrink: 0; }
+  .brand { display: none; }
+  .el-menu { display: flex; justify-content: space-evenly; }
+  .el-main { padding: 8px; }
 }
 
 .aside {

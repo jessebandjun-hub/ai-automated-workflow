@@ -9,8 +9,9 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+from packages.common.config import get_settings
 from packages.common.errors import InvalidArgumentError, UpstreamError
 from packages.schemas.evidence import Evidence, compute_snippet_hash, make_evidence_id
 from services.project.ignore_rules import DEFAULT_IGNORE_PATTERNS, PathRules
@@ -43,7 +44,8 @@ class CodeQuery:
         if not 0 <= self.context_lines <= MAX_CONTEXT_LINES:
             raise InvalidArgumentError("context_lines 超出范围", details={"max": MAX_CONTEXT_LINES})
         for glob in (*self.file_globs, *self.paths):
-            if glob.startswith("-") or ".." in glob.split("/") or glob.startswith("/"):
+            path = PureWindowsPath(glob)
+            if glob.startswith("-") or path.anchor or ".." in path.parts:
                 raise InvalidArgumentError("路径范围非法", details={"path": glob})
 
 
@@ -60,12 +62,12 @@ class CodeSearcher:
     def __init__(
         self,
         *,
-        ripgrep_bin: str = "rg",
+        ripgrep_bin: str | None = None,
         max_file_bytes: int = 1_048_576,
         max_output_bytes: int = 8 * 1024 * 1024,
         timeout: float = 30.0,
     ) -> None:
-        self._bin = ripgrep_bin
+        self._bin = ripgrep_bin if ripgrep_bin is not None else get_settings().ripgrep_bin
         self._max_file_bytes = max_file_bytes
         self._max_output_bytes = max_output_bytes
         self._timeout = timeout
@@ -135,7 +137,8 @@ class CodeSearcher:
                 continue
             seen.add((path, line_number))
 
-            relative = path[2:] if path.startswith("./") else path
+            # Windows 的 rg 目录搜索返回 .\src\...，快照和 Git 索引使用 src/...。
+            relative = Path(path).as_posix()
             if not allowed(relative):
                 continue
 
@@ -168,13 +171,24 @@ class CodeSearcher:
             )
         return result
 
+    async def _spawn(self, *args: str, root: Path | None = None) -> asyncio.subprocess.Process:
+        try:
+            return await asyncio.create_subprocess_exec(
+                *args,
+                cwd=root,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            if root is not None and not await asyncio.to_thread(root.is_dir):
+                raise UpstreamError("检索基线目录不存在，请重新同步项目") from exc
+            raise UpstreamError(
+                "找不到 ripgrep，请安装 rg 或配置 EDA_RIPGREP_BIN 后重启 Worker",
+                details={"reason": "ripgrep_missing"},
+            ) from exc
+
     async def _run(self, args: list[str], root: Path) -> tuple[str, bool]:
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        process = await self._spawn(*args, root=root)
         stdout_stream = process.stdout
         stderr_stream = process.stderr
         if stdout_stream is None or stderr_stream is None:
@@ -223,12 +237,7 @@ class CodeSearcher:
         return b"".join(chunks).decode("utf-8", errors="replace"), truncated
 
     async def version(self) -> str:
-        process = await asyncio.create_subprocess_exec(
-            self._bin,
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        process = await self._spawn(self._bin, "--version")
         stdout, _ = await process.communicate()
         if process.returncode != 0:
             raise UpstreamError("ripgrep 不可用", details={"bin": self._bin})

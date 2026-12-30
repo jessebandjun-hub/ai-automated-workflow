@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus'
 
 import { listProjects, registerProject } from '@/api/projects'
 import type { Project } from '@/types/project'
+import { useAuthStore } from '@/stores/auth'
 
 const router = useRouter()
 
@@ -29,6 +30,34 @@ const statusOptions = [
 const registerVisible = ref(false)
 const registering = ref(false)
 const projectYaml = ref('')
+const auth = useAuthStore()
+const advanced = ref(false)
+const repo = reactive({ url: '', branch: 'main', id: '', name: '', approver: '' })
+
+function inferRepository() {
+  const name = repo.url.trim().split(/[/:]/).pop()?.replace(/\.git$/, '') ?? ''
+  if (!repo.name) repo.name = name
+  if (!repo.id) repo.id = name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 64)
+}
+
+function generateYaml() {
+  const quote = JSON.stringify
+  const owner = auth.user?.external_id
+  return [
+    'project:', `  id: ${quote(repo.id.trim())}`, `  name: ${quote(repo.name.trim())}`,
+    'repository:', `  url: ${quote(repo.url.trim())}`, `  default_branch: ${quote(repo.branch.trim())}`,
+    'owners:', `  maintainers: ${quote(owner ? [owner] : [])}`,
+    `  approvers: ${quote(repo.approver.trim() ? [repo.approver.trim()] : [])}`,
+    'context:', '  documents: ["README.md", "docs/**/*.md"]', '  code_include: ["src/**", "apps/**", "packages/**", "services/**", "tests/**"]',
+    '  ignore: ["node_modules", "dist", ".env", "secrets"]',
+    'privacy_level: no_egress',
+  ].join('\n')
+}
+
+function toggleAdvanced() {
+  if (!advanced.value) projectYaml.value = generateYaml()
+  advanced.value = !advanced.value
+}
 
 async function load(): Promise<void> {
   loading.value = true
@@ -61,11 +90,20 @@ function openDetail(row: Project): void {
 }
 
 function openRegister(): void {
+  Object.assign(repo, { url: '', branch: 'main', id: '', name: '', approver: '' })
   projectYaml.value = ''
+  advanced.value = false
   registerVisible.value = true
 }
 
 async function submitRegister(): Promise<void> {
+  if (!advanced.value) {
+    if (!auth.user || !repo.url.trim() || !repo.branch.trim() || !repo.name.trim() || !/^[a-z0-9-]{3,64}$/.test(repo.id)) {
+      ElMessage.warning('请填写仓库、分支、名称和有效的项目标识')
+      return
+    }
+    projectYaml.value = generateYaml()
+  }
   if (!projectYaml.value.trim()) {
     ElMessage.warning('请填写 project.yaml')
     return
@@ -207,14 +245,56 @@ onMounted(load)
   <el-dialog
     v-model="registerVisible"
     title="注册项目"
-    width="720px"
+    width="min(680px, 96vw)"
   >
     <el-alert
       type="info"
       :closable="false"
-      title="提交 project.yaml 后进入待审核，管理员审核通过后才生效。凭证不要写入配置。"
+      title="管理员审核后生效。默认仅使用本地模型，不要在地址或配置中填写凭证。"
     />
+    <el-button
+      link
+      type="primary"
+      class="yaml"
+      @click="toggleAdvanced"
+    >
+      {{ advanced ? '返回表单（放弃手动修改）' : '查看并编辑高级 YAML' }}
+    </el-button>
+    <el-form
+      v-if="!advanced"
+      label-position="top"
+      class="yaml"
+      @submit.prevent="submitRegister"
+    >
+      <el-form-item label="GitLab 仓库地址">
+        <el-input
+          v-model="repo.url"
+          placeholder="https://gitlab.example.com/group/repo.git"
+          @blur="inferRepository"
+        />
+      </el-form-item>
+      <el-form-item label="默认分支">
+        <el-input v-model="repo.branch" />
+      </el-form-item>
+      <el-form-item label="项目名称">
+        <el-input v-model="repo.name" />
+      </el-form-item>
+      <el-form-item label="项目标识（3–64 个小写字母、数字或短横线）">
+        <el-input
+          v-model="repo.id"
+          maxlength="64"
+        />
+      </el-form-item>
+      <el-form-item label="方案审批人 ID（可选）">
+        <el-input
+          v-model="repo.approver"
+          placeholder="留空时由平台管理员审批"
+        />
+      </el-form-item>
+      <small>你将成为项目维护者。默认分析 src、apps、packages、services 和 tests，其他目录请编辑高级 YAML。</small>
+    </el-form>
     <el-input
+      v-else
       v-model="projectYaml"
       class="yaml"
       type="textarea"

@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import fcntl
+import errno
 import os
 import re
 import shutil
+import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -162,7 +163,22 @@ class RepoCache:
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            await asyncio.to_thread(fcntl.flock, descriptor, fcntl.LOCK_EX)
+            # 非阻塞尝试，避免等待者取消后后台线程继续操作已关闭的描述符。
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                        raise
+                    await asyncio.sleep(0.1)
             yield
         finally:
             os.close(descriptor)

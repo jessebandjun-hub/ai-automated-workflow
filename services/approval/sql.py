@@ -84,6 +84,25 @@ class SqlSolutionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def get(self, task_id: uuid.UUID, version: int) -> SolutionInfo:
+        row = await self._session.scalar(
+            select(Solution).where(Solution.task_id == task_id, Solution.version == version)
+        )
+        if row is None:
+            raise NotFoundError("方案版本不存在")
+        return _to_solution(row)
+
+    async def set_status(self, solution: SolutionInfo, status: str) -> None:
+        row = await self._session.scalar(
+            select(Solution)
+            .where(Solution.id == solution.id, Solution.status == SOLUTION_STATUS_PENDING)
+            .with_for_update()
+        )
+        if row is None:
+            raise StateConflictError("方案已处理")
+        row.status = status
+        await self._session.flush()
+
     async def create(
         self,
         *,

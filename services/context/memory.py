@@ -184,5 +184,18 @@ class InMemorySnapshotStore:
     async def get_snapshot(self, *, snapshot_id: str) -> ContextSnapshot | None:
         return self._snapshots.get(snapshot_id)
 
+    async def update_payload(
+        self, *, task_id: uuid.UUID, task_version: int, snapshot_id: str, payload: Mapping[str, Any]
+    ) -> bool:
+        binding = self._bindings.get(snapshot_id)
+        if (
+            binding is None
+            or binding["task_id"] != task_id
+            or binding["task_version"] != task_version
+        ):
+            return False
+        binding["payload"] = {**binding["payload"], **dict(payload)}
+        return True
+
     def binding_of(self, snapshot_id: str) -> dict[str, Any]:
         return dict(self._bindings[snapshot_id])

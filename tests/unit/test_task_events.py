@@ -34,15 +34,13 @@ class FakeSource:
         self._batches = list(batches)
         self.calls = 0
 
-    async def get_status(self, task_ref: str) -> str:
-        return self._statuses[min(self.calls, len(self._statuses) - 1)]
-
-    async def list_events(
+    async def poll(
         self, task_ref: str, *, after_id: int | None, limit: int
-    ) -> list[TaskEventInfo]:
+    ) -> tuple[str, list[TaskEventInfo]]:
+        status = self._statuses[min(self.calls, len(self._statuses) - 1)]
         batch = self._batches[self.calls] if self.calls < len(self._batches) else []
         self.calls += 1
-        return [event for event in batch if after_id is None or event.id > after_id][:limit]
+        return status, [event for event in batch if after_id is None or event.id > after_id][:limit]
 
 
 def test_format_sse_frame() -> None:

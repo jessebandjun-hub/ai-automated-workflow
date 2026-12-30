@@ -129,6 +129,7 @@ def test_load_catalog_rejects_invalid_files(tmp_path: Path) -> None:
 
 def test_resolve_tier_by_stage_and_override() -> None:
     assert resolve_tier(RouteRequest(stage="analyze")) is ModelTier.HIGH
+    assert resolve_tier(RouteRequest(stage="analyzing")) is ModelTier.HIGH
     assert resolve_tier(RouteRequest(stage="project_resolve")) is ModelTier.LIGHT
     assert resolve_tier(RouteRequest(stage="code_review")) is ModelTier.REVIEW
     assert resolve_tier(RouteRequest(stage="unknown-stage")) is DEFAULT_TIER
@@ -182,6 +183,17 @@ def test_task_budget_boundaries() -> None:
     TaskBudget(token_budget=100, token_used=60).ensure_available(requested_tokens=-5)
     with pytest.raises(BudgetExceededError):
         TaskBudget(token_budget=100, token_used=60).ensure_available(requested_tokens=41)
+
+
+async def test_budget_blocks_exhausted_and_prompt_only(catalog: ModelCatalog) -> None:
+    provider = FakeProvider([])
+    gateway = ModelGateway(catalog=catalog, provider=provider)
+    for used in (100, 99):
+        with pytest.raises(BudgetExceededError):
+            await gateway.complete(
+                ModelRequest(messages=MESSAGES, stage="analyze", budget=TaskBudget(100, used))
+            )
+    assert not provider.calls
 
 
 async def test_gateway_records_usage(catalog: ModelCatalog) -> None:

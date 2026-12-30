@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
@@ -108,13 +108,40 @@ async function handleReview(version: ConfigVersion, decision: 'approve' | 'rejec
   await Promise.all([loadProject(), loadVersions()])
 }
 
+let timer: number | undefined
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+  window.clearTimeout(timer)
+})
+
 async function handleSync(full: boolean): Promise<void> {
+  if (syncing.value) return
   syncing.value = true
   try {
     const result = full ? await reindexProject(projectId.value) : await syncProject(projectId.value)
-    ElMessage.success(`已受理，Commit ${result.commit.slice(0, 12)}，变更文件 ${result.changed_files}`)
-    await loadContext()
-  } finally {
+    ElMessage.info(`已受理 ${result.commit.slice(0, 12)}，正在同步索引`)
+    const deadline = Date.now() + 120000
+    async function poll(): Promise<void> {
+      if (disposed) return
+      try {
+        await loadContext()
+        if (disposed) return
+        const job = contextStatus.value?.sync
+        if (job?.id === result.sync_id && job.status !== 'running') {
+          if (job.status === 'succeeded') ElMessage.success('索引已更新')
+          else ElMessage.error('索引未完成，请检查索引状态后重试')
+        } else if (Date.now() < deadline) {
+          timer = window.setTimeout(poll, 2500)
+          return
+        } else ElMessage.warning('尚未收到完成结果，稍后请刷新项目状态')
+      } catch {
+        // 请求错误已由统一拦截器提示，停止轮询。
+      }
+      syncing.value = false
+    }
+    await poll()
+  } catch {
     syncing.value = false
   }
 }
@@ -349,6 +376,12 @@ onMounted(loadAll)
         </el-tab-pane>
 
         <el-tab-pane label="上下文与索引">
+          <el-alert
+            v-if="contextStatus?.sync && contextStatus.sync.status !== 'succeeded'"
+            :closable="false"
+            :type="contextStatus.sync.status === 'running' ? 'info' : 'error'"
+            :title="contextStatus.sync.status === 'running' ? '已提交索引请求，等待 Worker 完成' : '上次索引未完成，请检查分支或重新同步'"
+          />
           <el-descriptions
             v-if="contextStatus"
             :column="3"

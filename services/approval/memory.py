@@ -32,6 +32,18 @@ class InMemorySolutionRepository:
     def __init__(self) -> None:
         self._rows: dict[tuple[uuid.UUID, int], SolutionInfo] = {}
 
+    async def get(self, task_id: uuid.UUID, version: int) -> SolutionInfo:
+        row = self._rows.get((task_id, version))
+        if row is None:
+            raise NotFoundError("方案版本不存在")
+        return row
+
+    async def set_status(self, solution: SolutionInfo, status: str) -> None:
+        current = await self.get(solution.task_id, solution.version)
+        if current.id != solution.id or current.status != SOLUTION_STATUS_PENDING:
+            raise StateConflictError("方案已处理")
+        self._rows[solution.task_id, solution.version] = replace(current, status=status)
+
     async def create(
         self,
         *,

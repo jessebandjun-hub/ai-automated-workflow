@@ -19,6 +19,8 @@ htmlcov/
 
 # 运行时数据
 /workspace-data/
+/cache/
+/projects/
 logs/
 *.log
 

@@ -58,6 +58,10 @@ class ApprovalInfo:
 class SolutionRepository(Protocol):
     """方案版本：同一任务版本号唯一（uq_solutions_task_version）。"""
 
+    async def get(self, task_id: uuid.UUID, version: int) -> SolutionInfo: ...
+
+    async def set_status(self, solution: SolutionInfo, status: str) -> None: ...
+
     async def create(
         self,
         *,

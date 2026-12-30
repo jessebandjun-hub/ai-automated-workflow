@@ -18,7 +18,7 @@ async function handleSubmit(): Promise<void> {
   loading.value = true
   try {
     await auth.login({ external_id: form.external_id, name: form.name })
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/dashboard'
+    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/tasks'
     await router.push(redirect)
   } finally {
     loading.value = false

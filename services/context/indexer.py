@@ -9,6 +9,8 @@ document（文档元数据）、embedding（向量片段）。
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -34,6 +36,17 @@ from services.project.ignore_rules import PathRules
 
 MAX_ERROR_MESSAGE_CHARS = 500
 _UNREADABLE = "unreadable"
+
+
+def _rules_fingerprint(rules: PathRules) -> str:
+    """索引范围规则指纹：规则变化但 Commit 未变时也必须重建索引。"""
+    payload = {
+        "code_include": list(rules.code_include_patterns),
+        "documents": list(rules.document_patterns),
+        "ignore": list(rules.ignore_patterns),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -104,8 +117,13 @@ class ContextIndexer:
                 for name, record in latest.items()
                 if record is None or record.status != "succeeded"
             ]
-            if incomplete and not full:
-                # 索引缺失或整体失败时无法只靠变更文件恢复，按全量重跑避免漏索引
+            fingerprint = _rules_fingerprint(rules)
+            stale_rules = any(
+                record is not None and record.stats.get("rules_fingerprint") != fingerprint
+                for record in latest.values()
+            )
+            if (incomplete or stale_rules) and not full:
+                # 索引缺失、整体失败或规则变化时无法只靠变更文件恢复，按全量重跑避免漏索引
                 full = True
             base = self._base_commit(latest["code"], commit=commit, full=full)
             retry = self._retry_paths(latest)
@@ -185,13 +203,16 @@ class ContextIndexer:
                     attempt=self._next_attempt(previous),
                 )
                 try:
-                    stats = await workers[index_type]()
+                    stats = {**(await workers[index_type]()), "rules_fingerprint": fingerprint}
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_MESSAGE_CHARS]
                     await self._store.finish_index(
                         index_id=record.id,
                         status="failed",
-                        stats={"mode": "full" if base is None else "incremental"},
+                        stats={
+                            "mode": "full" if base is None else "incremental",
+                            "rules_fingerprint": fingerprint,
+                        },
                         error=error,
                     )
                     records[index_type] = replace(

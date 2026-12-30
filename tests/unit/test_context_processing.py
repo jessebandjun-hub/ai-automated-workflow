@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from services.context.ast_parser import AstParser
 from services.context.chunker import chunk_code, chunk_markdown, compute_chunk_hash
 from services.context.document_loader import DocumentLoader
@@ -121,14 +123,36 @@ def test_document_loader_reads_and_rejects(tmp_path: Path) -> None:
     (tmp_path / "docs" / "big.md").write_text("x" * 128, encoding="utf-8")
     (tmp_path / "docs" / "binary.md").write_bytes(b"\x00\x01\x02")
     (tmp_path / "outside.md").write_text("# 外部\n", encoding="utf-8")
-    (tmp_path / "docs" / "link.md").symlink_to(tmp_path / "outside.md")
 
     assert loader.max_file_bytes == 64
     assert loader.read_text(tmp_path, "docs/guide.md") is not None
     assert loader.read_text(tmp_path, "docs/big.md") is None
     assert loader.read_text(tmp_path, "docs/binary.md") is None
-    assert loader.read_text(tmp_path, "docs/link.md") is None
-    assert loader.read_text(tmp_path, "../outside.md") is None
+    assert loader.read_text(tmp_path / "docs", "../outside.md") is None
+
+
+def test_document_loader_checks_symlink_before_resolving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 不依赖系统创建链接权限，也能验证读取前的链接判断。
+    candidate = tmp_path / "guide.md"
+    candidate.write_text("# 指南\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == candidate)
+    assert DocumentLoader().read_text(tmp_path, "guide.md") is None
+
+
+def test_document_loader_rejects_internal_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "guide.md"
+    target.write_text("# 指南\n", encoding="utf-8")
+    try:
+        (tmp_path / "link.md").symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows 当前用户无符号链接权限；启用开发者模式后可验证真实链接")
+        raise
+    loader = DocumentLoader()
+    assert loader.read_text(tmp_path, "guide.md") is not None
+    assert loader.read_text(tmp_path, "link.md") is None
 
 
 def test_load_document_and_iteration(tmp_path: Path) -> None:

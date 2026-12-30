@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.errors import NotFoundError
@@ -176,6 +176,16 @@ async def verify_snapshot(
     return SnapshotValidation(valid=True)
 
 
+async def verify_index_versions(snapshot: ContextSnapshot, *, store: ContextStore) -> bool:
+    """快照绑定的索引版本必须仍与项目最新成功的索引版本一致。"""
+    for index_type in INDEX_TYPES:
+        record = await store.latest_index(project_id=snapshot.project_id, index_type=index_type)
+        current = record.version if record is not None and record.status == "succeeded" else None
+        if snapshot.index_versions.get(index_type) != current:
+            return False
+    return True
+
+
 class SqlSnapshotStore:
     """基于 task_contexts 的快照持久化与读取。"""
 
@@ -191,6 +201,13 @@ class SqlSnapshotStore:
         snapshot: ContextSnapshot,
         payload: dict[str, Any] | None = None,
     ) -> TaskContext:
+        await self._session.execute(
+            update(TaskContext)
+            .where(
+                TaskContext.task_id == task_id, TaskContext.stage == stage, TaskContext.is_current
+            )
+            .values(is_current=False)
+        )
         data = snapshot.to_payload()
         row = TaskContext(
             task_id=task_id,
@@ -223,10 +240,35 @@ class SqlSnapshotStore:
         ).scalar_one_or_none()
         if row is None:
             return None
-        return _from_row(row)
+        return snapshot_from_row(row)
+
+    async def update_payload(
+        self, *, task_id: uuid.UUID, task_version: int, snapshot_id: str, payload: Mapping[str, Any]
+    ) -> bool:
+        row = await self.current(task_id, task_version, snapshot_uuid(snapshot_id))
+        if row is None:
+            return False
+        row.payload = {**(row.payload or {}), **dict(payload)}
+        await self._session.flush()
+        return True
+
+    async def current(
+        self, task_id: uuid.UUID, version: int, snapshot_id: uuid.UUID | None
+    ) -> TaskContext | None:
+        if snapshot_id is None:
+            return None
+        row: TaskContext | None = await self._session.scalar(
+            select(TaskContext).where(
+                TaskContext.task_id == task_id,
+                TaskContext.task_version == version,
+                TaskContext.snapshot_id == snapshot_id,
+                TaskContext.stage == "analyzing",
+            )
+        )
+        return row
 
 
-def _from_row(row: TaskContext) -> ContextSnapshot | None:
+def snapshot_from_row(row: TaskContext) -> ContextSnapshot | None:
     payload = row.payload or {}
     snapshot_id = payload.get("snapshot_id")
     project_id = payload.get("project_id")

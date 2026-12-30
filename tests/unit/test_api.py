@@ -50,7 +50,7 @@ def test_invalid_token_is_rejected() -> None:
 
 def test_skeleton_route_returns_not_implemented() -> None:
     # 任务管理已实现（P2-1），仍属后续阶段的端点继续返回 501
-    response = client.get("/api/v1/tasks/TASK-1001/report", headers=auth_header())
+    response = client.get("/api/v1/tasks/TASK-1001/test-results", headers=auth_header())
     assert response.status_code == 501
     body = response.json()["error"]
     assert body["code"] == "NOT_IMPLEMENTED"

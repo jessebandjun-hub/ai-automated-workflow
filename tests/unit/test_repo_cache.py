@@ -13,15 +13,13 @@ from services.context.repo_cache import RepoCache
 GIT_AUTHOR = ["-c", "user.name=EDA Test", "-c", "user.email=eda@example.com"]
 
 
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
         ["git", *GIT_AUTHOR, *args],
         cwd=str(repo),
         check=True,
         capture_output=True,
-        text=True,
     )
-    return result.stdout.strip()
 
 
 @pytest.fixture

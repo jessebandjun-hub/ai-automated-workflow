@@ -45,8 +45,12 @@ TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
         {TaskStatus.ANALYZING, TaskStatus.FAILED, TaskStatus.BLOCKED}
     ),
     TaskStatus.ANALYZING: frozenset({TaskStatus.DESIGNING, TaskStatus.FAILED, TaskStatus.BLOCKED}),
-    TaskStatus.DESIGNING: frozenset({TaskStatus.PENDING_SOLUTION_APPROVAL, TaskStatus.FAILED}),
-    TaskStatus.PENDING_SOLUTION_APPROVAL: frozenset({TaskStatus.DESIGNING, TaskStatus.APPROVED}),
+    TaskStatus.DESIGNING: frozenset(
+        {TaskStatus.PENDING_SOLUTION_APPROVAL, TaskStatus.FAILED, TaskStatus.BLOCKED}
+    ),
+    TaskStatus.PENDING_SOLUTION_APPROVAL: frozenset(
+        {TaskStatus.DESIGNING, TaskStatus.APPROVED, TaskStatus.BLOCKED}
+    ),
     TaskStatus.APPROVED: frozenset({TaskStatus.DEVELOPING}),
     TaskStatus.DEVELOPING: frozenset({TaskStatus.TESTING, TaskStatus.BLOCKED, TaskStatus.FAILED}),
     TaskStatus.TESTING: frozenset(

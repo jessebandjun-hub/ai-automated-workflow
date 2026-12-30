@@ -22,7 +22,7 @@ class TaskBudget:
         if self.token_budget is None:
             return
         projected = self.token_used + max(requested_tokens, 0)
-        if projected > self.token_budget:
+        if self.token_used >= self.token_budget or projected > self.token_budget:
             raise BudgetExceededError(
                 "任务 token 预算已用尽",
                 details={

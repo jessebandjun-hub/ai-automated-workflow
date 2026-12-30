@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from packages.common.errors import InvalidArgumentError
+from packages.common.errors import InvalidArgumentError, UpstreamError
 from services.context.code_search import CodeQuery, CodeSearcher
 from services.project.ignore_rules import PathRules
 
@@ -108,13 +108,25 @@ async def test_invalid_query_is_rejected(
 ) -> None:
     with pytest.raises(InvalidArgumentError):
         await searcher.search(root=root, commit=COMMIT, query=CodeQuery(pattern="   "), rules=rules)
-    with pytest.raises(InvalidArgumentError):
+    for path in ("../outside", r"..\outside", r"C:\outside", r"\outside", r"\\host\share"):
+        with pytest.raises(InvalidArgumentError):
+            await searcher.search(
+                root=root,
+                commit=COMMIT,
+                query=CodeQuery(pattern="handler", paths=(path,)),
+                rules=rules,
+            )
+
+
+async def test_missing_ripgrep_has_actionable_error(root: Path, rules: PathRules) -> None:
+    searcher = CodeSearcher(ripgrep_bin=str(root / "missing-rg.exe"))
+    with pytest.raises(UpstreamError, match="EDA_RIPGREP_BIN") as failure:
         await searcher.search(
-            root=root,
-            commit=COMMIT,
-            query=CodeQuery(pattern="handler", paths=["../outside"]),
-            rules=rules,
+            root=root, commit=COMMIT, query=CodeQuery(pattern="handler"), rules=rules
         )
+    assert failure.value.details == {"reason": "ripgrep_missing"}
+    with pytest.raises(UpstreamError, match="EDA_RIPGREP_BIN"):
+        await searcher.version()
 
 
 async def test_ripgrep_version(searcher: CodeSearcher) -> None:

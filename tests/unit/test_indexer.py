@@ -307,6 +307,29 @@ async def test_unchanged_commit_produces_no_new_version(root: Path, rules: PathR
     assert set(result.indexes) == set(INDEX_TYPES)
 
 
+async def test_rules_change_at_same_commit_rebuilds_index(root: Path, rules: PathRules) -> None:
+    store = FakeStore()
+    indexer = _indexer(store, FakeGit(root, COMMIT_1))
+    await indexer.build(project_id=PROJECT_ID, branch="develop", commit=COMMIT_1, rules=rules)
+    record_count = len(store.records)
+
+    changed = PathRules(
+        code_include=["src/**", "lib/**"],
+        documents=["docs/**/*.md"],
+        ignore=["node_modules"],
+    )
+    result = await indexer.build(
+        project_id=PROJECT_ID, branch="develop", commit=COMMIT_1, rules=changed
+    )
+
+    # Commit 未变但索引范围变化：必须全量重建，避免快照引用旧范围索引
+    assert result.full is True
+    assert len(store.records) == record_count + len(INDEX_TYPES)
+    assert all(record.status == "succeeded" for record in store.records[record_count:])
+    assert all(record.stats["rules_fingerprint"] for record in store.records[record_count:])
+    assert all(record.stats["mode"] == "full" for record in store.records[record_count:])
+
+
 async def test_removed_files_are_dropped_from_index(root: Path, rules: PathRules) -> None:
     store = FakeStore()
     await _indexer(store, FakeGit(root, COMMIT_1)).build(

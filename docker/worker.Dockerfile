@@ -1,23 +1,4 @@
-FROM python:3.11-slim
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app
-
-WORKDIR /app
-
-RUN groupadd --gid 1000 eda && useradd --uid 1000 --gid eda --create-home eda
-
-COPY pyproject.toml README.md ./
-COPY apps ./apps
-COPY packages ./packages
-COPY services ./services
-COPY migrations ./migrations
-COPY alembic.ini ./
-
-RUN pip install --no-cache-dir .
-
-USER eda
-
+# 与 API 使用同一运行环境。单独构建时先构建 API 镜像并传入 API_IMAGE。
+ARG API_IMAGE=eda-api:local
+FROM ${API_IMAGE}
 CMD ["python", "-m", "services.worker"]

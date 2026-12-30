@@ -69,7 +69,7 @@ async def create_task(harness: MvpHarness) -> str:
         priority="normal",
         source_channel="api",
         source_event_id=None,
-        constraints=[],
+        constraints=["保持现有接口兼容"],
         creator_external_id="user-001",
         creator_name="张三",
         creator_role="developer",
@@ -343,6 +343,9 @@ async def test_resume_after_blocked_reruns_analysis(harness: MvpHarness) -> None
     )
     harness.provider.confidence = 0.85
     result = await harness.loop.resume(task_ref=task_no)
+    for run in harness.runs.records[-2:]:
+        assert run.input["user_input"]["supplements"] == ["已补充链路耗时数据"]
+        assert run.input["user_input"]["constraints"] == ["保持现有接口兼容"]
 
     events = await harness.tasks.list_events(task_no)
     assert [event.to_status for event in events] == [
@@ -446,6 +449,7 @@ async def test_approve_moves_task_to_approved(harness: MvpHarness) -> None:
 
     task = await harness.tasks.get(task_no)
     events = await harness.tasks.list_events(task_no)
+    assert (await harness.solutions.get(task.id, task.solution_version)).status == "approved"
     assert decided.decision == "approved"
     assert decided.approver_id == "user-002"
     assert decided.comment == "方案可行"
@@ -475,10 +479,26 @@ async def test_reject_returns_task_to_designing(harness: MvpHarness) -> None:
 
     task = await harness.tasks.get(task_no)
     events = await harness.tasks.list_events(task_no)
+    assert (await harness.solutions.get(task.id, task.solution_version)).status == "rejected"
     assert decided.decision == "rejected"
     assert task.status == "designing"
     assert events[-1].to_status == "designing"
     assert events[-1].payload.get("decision") == "rejected"
+
+
+async def test_snapshot_mismatch_blocks_approval(harness: MvpHarness) -> None:
+    import uuid
+
+    task_no = await create_task(harness)
+    result = await harness.loop.run(task_ref=task_no)
+    assert result.approval is not None
+    await harness.tasks.bind_snapshot(task_no, snapshot_id=uuid.uuid4())
+    decision = await harness.approval_service.decide(
+        str(result.approval.id), action=ApprovalAction.APPROVE, approver=approver()
+    )
+    assert decision.decision == "expired"
+    assert (await harness.tasks.get(task_no)).status == "blocked"
+    assert (await harness.solutions.get(result.task.id, 1)).status == "expired"
 
 
 async def test_leaving_gate_without_approval_record_is_rejected(harness: MvpHarness) -> None:

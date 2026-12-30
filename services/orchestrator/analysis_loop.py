@@ -38,7 +38,7 @@ from services.context.snapshot import ContextSnapshot, build_snapshot, snapshot_
 from services.context.store import ContextStore
 from services.model_gateway.budget import TaskBudget
 from services.observability import get_logger
-from services.orchestrator.errors import LoopStepError
+from services.orchestrator.errors import LoopStepError, SnapshotInvalidatedError
 from services.project.ignore_rules import PathRules, build_path_rules
 from services.project.service import ProjectDirectory, ProjectInfo
 from services.reporting.analysis_report import render_analysis_report
@@ -46,6 +46,7 @@ from services.task.repository import TaskRepository
 from services.task.service import TaskInfo
 from services.task.state_machine import TaskStatus
 from services.tool_gateway.dispatcher import ToolGateway
+from services.tool_gateway.errors import SNAPSHOT_MISMATCH
 from services.tool_gateway.registry import ToolRequest
 
 logger = get_logger("services.orchestrator.analysis_loop")
@@ -75,6 +76,12 @@ class SnapshotSink(Protocol):
     ) -> Any: ...
 
     async def get_snapshot(self, *, snapshot_id: str) -> ContextSnapshot | None: ...
+
+    async def update_payload(
+        self, *, task_id: uuid.UUID, task_version: int, snapshot_id: str, payload: Mapping[str, Any]
+    ) -> bool:
+        """合并快照绑定的持久化结果（报告、分析记录 ID 等），供所有入口共用。"""
+        ...
 
 
 @dataclass(frozen=True)
@@ -146,14 +153,15 @@ def _merge_usage(base: Mapping[str, Any], extra: Mapping[str, Any]) -> dict[str,
 
 
 def derive_keywords(text: str, *, limit: int = 3) -> list[str]:
-    """从任务文本提取检索关键词：标识符与中文词组，去重后按出现顺序截断。"""
-    keywords: list[str] = []
-    for token in _TOKEN_PATTERN.findall(text):
-        if token not in keywords:
-            keywords.append(token)
-        if len(keywords) >= limit:
-            break
-    return keywords
+    """优先保留代码标识符，再从去掉问句和连接词的中文短语中提取线索。"""
+    cleaned = re.sub(
+        r"请帮我|帮我|排查一下|看一下|为什么|怎么回事|如何|能否|请问|出现了|没有|导致|之后|点击|页面|[在的后时了]",
+        " ",
+        text,
+    )
+    tokens = list(dict.fromkeys(_TOKEN_PATTERN.findall(cleaned)))
+    tokens.sort(key=lambda word: not word.isascii())
+    return [word[:128] for word in tokens[: max(0, limit)]]
 
 
 class AnalysisLoop:
@@ -210,6 +218,38 @@ class AnalysisLoop:
             rules=build_path_rules(project.context_config),
         )
 
+    async def restore_context(self, task: TaskInfo) -> LoopContext:
+        """重建已启动阶段的运行期对象，不重复发送 START 事件。"""
+        if not task.project_key:
+            raise InvalidArgumentError("请先关联项目")
+        project = await self._deps.projects.get(project_key=task.project_key)
+        if project is None or project.status != "active" or project.config_status != "active":
+            raise InvalidArgumentError("项目未生效，无法执行任务")
+        return LoopContext(
+            task.task_no, "worker", task, project, build_path_rules(project.context_config)
+        )
+
+    async def _user_input(self, task_ref: str) -> dict[str, list[str]]:
+        inputs: dict[str, list[str]] = {
+            "constraints": [],
+            "supplements": [],
+            "approval_feedback": [],
+        }
+        cursor: int | None = None
+        while True:
+            events = await self._deps.tasks.list_events(task_ref, after_id=cursor, limit=100)
+            for event in events:
+                data = event.payload
+                if event.to_status == TaskStatus.CREATED:
+                    inputs["constraints"].extend(data.get("constraints", []))
+                if event.from_status == TaskStatus.BLOCKED and data.get("supplement"):
+                    inputs["supplements"].append(data["supplement"])
+                if data.get("decision") == "rejected" and data.get("comment"):
+                    inputs["approval_feedback"].append(data["comment"])
+            if len(events) < 100:
+                return inputs
+            cursor = events[-1].id
+
     async def load_context(self, context: LoopContext) -> None:
         """同步仓库、增量索引、生成并保存快照，把任务推进到 analyzing。"""
         try:
@@ -227,6 +267,7 @@ class AnalysisLoop:
             actor_type="system",
             actor_id=context.actor,
             snapshot_id=snapshot_uuid(snapshot.snapshot_id),
+            expected_version=context.task.version,
             payload={
                 "snapshot_id": snapshot.snapshot_id,
                 "branch": snapshot.branch,
@@ -236,9 +277,6 @@ class AnalysisLoop:
                 "failed_indexes": sync.failed_types,
             },
         )
-        context.keywords = derive_keywords(
-            f"{context.task.title} {context.task.description or ''}"
-        ) or [context.task.title.strip()]
 
     async def analyze(self, context: LoopContext) -> None:
         """检索证据（工具网关）→ Analysis Agent（模型网关）→ 证据校验。"""
@@ -248,6 +286,11 @@ class AnalysisLoop:
         task = context.task
 
         try:
+            inputs = await self._user_input(context.task_ref)
+            hints = inputs["supplements"][-1:]
+            context.keywords = derive_keywords(
+                " ".join([*hints, task.title, task.description or ""])
+            ) or [task.title.strip()[:128]]
             # 项目上下文：项目信息 + 文档检索（project Agent 白名单）
             project_info = await self._call_tool(
                 context, tool="project_info", agent="project", arguments={}
@@ -295,17 +338,21 @@ class AnalysisLoop:
                 spec=ANALYSIS_SPEC,
                 task_id=task.id,
                 task_version=task.current_version,
-                payload=self._build_payload(
-                    task=task,
-                    project=project,
-                    snapshot=snapshot,
-                    evidence=context.evidence,
-                    project_info=project_info,
-                    commits=log_result.get("commits", []),
-                ),
+                payload={
+                    "user_input": inputs,
+                    **self._build_payload(
+                        task=task,
+                        project=project,
+                        snapshot=snapshot,
+                        evidence=context.evidence,
+                        project_info=project_info,
+                        commits=log_result.get("commits", []),
+                    ),
+                },
                 snapshot_id=snapshot_uuid(snapshot.snapshot_id),
                 privacy_level=project.privacy_level,
                 budget=TaskBudget(token_budget=task.token_budget, token_used=task.token_used),
+                tool_calls=context.tool_calls,
             )
             output = cast(AnalysisOutput, agent_result.output)
             verification = await verify_evidence(
@@ -367,6 +414,18 @@ class AnalysisLoop:
             evidence=context.evidence,
             verification=verification,
         )
+        await self._deps.snapshots.update_payload(
+            task_id=context.task.id,
+            task_version=context.task.current_version,
+            snapshot_id=snapshot.snapshot_id,
+            payload={
+                # 只持久化已通过校验的分析，驳回返工不再请求 Analysis Agent。
+                "report": context.report,
+                "analysis_run_id": str(context.agent_run_id) if context.agent_run_id else None,
+                "checked": verification.checked,
+                "referenced": verification.referenced,
+            },
+        )
 
         if output.confidence < self._deps.min_confidence:
             context.task = await self._deps.tasks.transition(
@@ -416,18 +475,25 @@ class AnalysisLoop:
                 spec=ARCHITECT_SPEC,
                 task_id=task.id,
                 task_version=task.current_version,
-                payload=self._build_design_payload(
-                    task=task,
-                    project=context.project,
-                    snapshot=snapshot,
-                    output=output,
-                    evidence=context.evidence,
-                ),
+                payload={
+                    "user_input": await self._user_input(context.task_ref),
+                    **self._build_design_payload(
+                        task=task,
+                        project=context.project,
+                        snapshot=snapshot,
+                        output=output,
+                        evidence=context.evidence,
+                    ),
+                },
                 snapshot_id=snapshot_uuid(snapshot.snapshot_id),
                 privacy_level=context.project.privacy_level,
                 budget=TaskBudget(token_budget=task.token_budget, token_used=task.token_used),
             )
             design = cast(ArchitectOutput, agent_result.output)
+            if any(
+                ref not in context.evidence for fact in design.facts for ref in fact.evidence_refs
+            ):
+                raise LoopStepError("方案引用了未经验证的证据", details={"task": task.task_no})
             context.task = await self._deps.tasks.record_usage(
                 context.task_ref,
                 tokens=int(agent_result.token_usage.get("total", 0)),
@@ -537,11 +603,10 @@ class AnalysisLoop:
 
         context.snapshot = snapshot
         context.task = await self._deps.tasks.bind_snapshot(
-            task.task_no, snapshot_id=snapshot_uuid(snapshot.snapshot_id)
+            task.task_no,
+            snapshot_id=snapshot_uuid(snapshot.snapshot_id),
+            expected_version=task.version,
         )
-        context.keywords = derive_keywords(
-            f"{context.task.title} {context.task.description or ''}"
-        ) or [context.task.title.strip()]
         return context
 
     async def resume(self, *, task_ref: str, actor_id: str | None = None) -> AnalysisLoopResult:
@@ -580,6 +645,7 @@ class AnalysisLoop:
             task_version=context.task.current_version,
             stage=STAGE_ANALYZING,
             snapshot=snapshot,
+            payload={"config_version": project.config_version},
         )
         return snapshot, sync
 
@@ -591,7 +657,7 @@ class AnalysisLoop:
         response = await self._deps.gateway.call(
             ToolRequest(
                 tool=tool,
-                task_id=context.task.task_no,
+                task_id=str(context.task.id),
                 project_id=context.project.project_key,
                 agent_run_id=context.tool_run_id,
                 agent=agent,
@@ -602,8 +668,13 @@ class AnalysisLoop:
         context.tool_calls += 1
         if not response.success:
             error = response.error or {}
+            if error.get("code") == SNAPSHOT_MISMATCH:
+                raise SnapshotInvalidatedError("分析期间基线或配置已变化，请重新分析")
+            message = f"工具调用失败：{tool}"
+            if (error.get("details") or {}).get("reason") == "ripgrep_missing":
+                message = "找不到 ripgrep，请联系管理员安装 rg 或配置 EDA_RIPGREP_BIN 后重启 Worker"
             raise LoopStepError(
-                f"工具调用失败：{tool}",
+                message,
                 details={
                     "tool": tool,
                     "agent": agent,
@@ -757,15 +828,20 @@ class AnalysisLoop:
         if isinstance(exc, AppError):
             code, message = exc.code, exc.message
         else:
-            code, message = "INTERNAL_ERROR", repr(exc)
+            code, message = "INTERNAL_ERROR", "任务执行异常，请联系管理员检查 Worker 日志"
         logger.error("analysis_loop_failed", stage=stage, task=task_ref, error=code)
+        invalidated = isinstance(exc, SnapshotInvalidatedError)
+        payload: dict[str, Any] = {"stage": stage, "error_code": code, "error": message}
+        if invalidated:
+            payload["reason"] = "snapshot_changed"
+            payload["open_questions"] = ["基线或配置已变化，请确认后重新分析"]
         try:
             await self._deps.tasks.transition(
                 task_ref,
-                TaskStatus.FAILED,
+                TaskStatus.BLOCKED if invalidated else TaskStatus.FAILED,
                 actor_type="system",
                 actor_id=actor,
-                payload={"stage": stage, "error_code": code, "error": message},
+                payload=payload,
             )
         except AppError:
             logger.warning("analysis_loop_fail_transition_skipped", stage=stage, task=task_ref)

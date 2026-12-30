@@ -276,10 +276,17 @@ class TaskService:
         creator_role: str,
     ) -> TaskInfo:
         """创建任务；同一来源事件重复提交时返回既有任务，不产生重复任务。"""
+
+        def existing_task(row: tuple[Task, Project | None, User | None]) -> TaskInfo:
+            info = _to_info(*row)
+            if info.creator_external_id != creator_external_id or info.project_key != project_key:
+                raise StateConflictError("该来源事件已关联其他任务")
+            return info
+
         if source_event_id:
             existing = await self._load_by_source(source_channel, source_event_id)
             if existing is not None:
-                return _to_info(*existing)
+                return existing_task(existing)
 
         project = await self._require_effective_project(project_key) if project_key else None
         creator = await self._ensure_user(
@@ -312,7 +319,7 @@ class TaskService:
             existing = await self._load_by_source(source_channel, source_event_id)
             if existing is None:
                 raise
-            return _to_info(*existing)
+            return existing_task(existing)
 
         self._session.add(
             TaskEvent(
@@ -428,7 +435,9 @@ class TaskService:
             "CursorResult[Any]",
             await self._session.execute(
                 update(Task)
-                .where(Task.id == task.id, Task.version == version)
+                .where(
+                    Task.id == task.id, Task.version == version, Task.status == TaskStatus.DESIGNING
+                )
                 .values(
                     solution_version=Task.solution_version + 1,
                     version=version + 1,
@@ -513,6 +522,13 @@ class TaskService:
             "version": task.version + 1,
             "updated_at": func.now(),
         }
+        if task.status == TaskStatus.BLOCKED and target is TaskStatus.ANALYZING:
+            # 历史快照仍保留。空绑定表示下一阶段必须重建上下文。
+            values["snapshot_id"] = None
+            if project is not None:
+                budget = project.limits.get("max_token_budget")
+                if isinstance(budget, int):
+                    values["token_budget"] = budget
         if target is TaskStatus.COMPLETED:
             values["completed_at"] = func.now()
         if snapshot_id is not None:

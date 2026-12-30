@@ -16,6 +16,7 @@ export interface Project {
   config_status: string
   status: string
   pending_version: number | null
+  roles: string[]
 }
 
 export interface ConfigVersion {
@@ -69,6 +70,7 @@ export interface ContextStatus {
   indexes: IndexStatus[]
   document_count: number
   last_synced_at: string | null
+  sync: { id: string; status: string } | null
 }
 
 export type ReviewDecision = 'approve' | 'reject'

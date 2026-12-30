@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -24,8 +25,10 @@ from services.approval.repository import (
     DECISION_REJECTED,
     ApprovalInfo,
     ApprovalRepository,
+    SolutionRepository,
 )
 from services.task.repository import TaskRepository
+from services.task.service import TaskInfo
 from services.task.state_machine import TaskStatus
 
 STAGE_SOLUTION_APPROVAL = "solution_approval"
@@ -61,9 +64,18 @@ def solution_approval_key(*, task_id: uuid.UUID, solution_version: int) -> str:
 class ApprovalService:
     """方案审批闸门：创建审批单与审批动作；状态转移统一走 TaskRepository。"""
 
-    def __init__(self, *, approvals: ApprovalRepository, tasks: TaskRepository) -> None:
+    def __init__(
+        self,
+        *,
+        approvals: ApprovalRepository,
+        tasks: TaskRepository,
+        solutions: SolutionRepository,
+        validate_snapshot: Callable[[TaskInfo], Awaitable[bool]] | None = None,
+    ) -> None:
         self._approvals = approvals
         self._tasks = tasks
+        self._solutions = solutions
+        self._validate_snapshot = validate_snapshot
 
     async def create_solution_approval(
         self,
@@ -119,17 +131,34 @@ class ApprovalService:
             )
 
         task = await self._tasks.get(str(approval.task_id))
-        if approval.solution_version != task.solution_version:
-            raise StateConflictError(
-                "审批单绑定的方案版本已不是当前版本",
-                details={
-                    "approval_id": approval_id,
-                    "approval_solution_version": approval.solution_version,
-                    "task_solution_version": task.solution_version,
-                },
-            )
-
+        if (
+            task.status != TaskStatus.PENDING_SOLUTION_APPROVAL
+            or approval.solution_version != task.solution_version
+        ):
+            # 迟到的旧单不得阻塞另一张新单。
+            raise StateConflictError("当前任务已不再等待这张审批单")
+        solution = await self._solutions.get(task.id, task.solution_version)
+        if solution.id != approval.solution_id or solution.status != DECISION_PENDING:
+            raise StateConflictError("审批单关联方案不匹配或已处理")
+        valid = (
+            approval.task_version == task.current_version
+            and approval.snapshot_id == task.snapshot_id == solution.snapshot_id
+        )
+        if valid and self._validate_snapshot is not None:
+            valid = await self._validate_snapshot(task)
         target = TaskStatus.APPROVED if action is ApprovalAction.APPROVE else TaskStatus.DESIGNING
+        if valid and action is ApprovalAction.REJECT:
+            previous = await self._approvals.list_for_task(task.id)
+            rejected = sum(
+                item.decision == DECISION_REJECTED and item.snapshot_id == task.snapshot_id
+                for item in previous
+            )
+            if rejected >= 2:
+                target = TaskStatus.BLOCKED
+        if not valid:
+            decision = "expired"
+            target = TaskStatus.BLOCKED
+            comment = "方案基线已变化或快照已过期，请补充信息后重新分析"
         await self._tasks.transition(
             task.task_no,
             target,
@@ -142,9 +171,13 @@ class ApprovalService:
                 "approval_id": str(approval.id),
                 "decision": decision,
                 "comment": comment,
+                "open_questions": ["已连续驳回三次，请人工确认需求后重新分析"]
+                if valid and target == TaskStatus.BLOCKED
+                else [],
                 "solution_version": approval.solution_version,
             },
         )
+        await self._solutions.set_status(solution, decision)
         return await self._approvals.decide(
             approval_id,
             decision=decision,

@@ -65,6 +65,8 @@ class ProjectResponse(BaseModel):
     config_status: str
     status: str
     pending_version: int | None = None
+    # 当前调用者在该项目的角色（平台管理员不依赖项目角色，可能为空）
+    roles: list[str] = Field(default_factory=list)
 
 
 class ConfigVersionResponse(BaseModel):
@@ -128,3 +130,4 @@ class ContextStatusResponse(BaseModel):
     indexes: list[IndexStatusResponse] = Field(default_factory=list)
     document_count: int = 0
     last_synced_at: datetime | None = None
+    sync: dict[str, str] | None = None

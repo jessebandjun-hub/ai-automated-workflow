@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Iterator
 
 import pytest
@@ -14,6 +15,12 @@ from packages.db.session import dispose_engine
 
 @pytest.fixture(scope="module")
 def postgres_dsn() -> Iterator[str]:
+    # 只复用 CI 明确分配的临时服务，绝不对开发库执行迁移降级测试。
+    if os.getenv("GITLAB_CI") == "true" and os.getenv("EDA_TEST_POSTGRES_DSN"):
+        yield os.environ["EDA_TEST_POSTGRES_DSN"]
+        asyncio.run(dispose_engine())
+        get_settings.cache_clear()
+        return
     try:
         container = PostgresContainer(
             "postgres:16.4",

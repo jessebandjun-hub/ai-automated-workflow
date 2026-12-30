@@ -60,6 +60,8 @@ class TaskResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+    # 当前调用者是否可启动、取消或恢复该任务
+    can_operate: bool = False
 
 
 class TaskEventResponse(BaseModel):

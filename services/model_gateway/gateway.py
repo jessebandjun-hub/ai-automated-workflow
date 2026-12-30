@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from packages.common.errors import UpstreamError
 from services.model_gateway.budget import TaskBudget
@@ -64,8 +64,14 @@ class ModelGateway:
             ),
             max_fallbacks=self._max_fallbacks,
         )
-        if request.budget is not None:
-            request.budget.ensure_available(requested_tokens=request.max_tokens or 0)
+        budget = request.budget
+        if budget is not None and budget.token_budget is not None:
+            # 保守预留输入及消息封装费用，实际用量以提供方返回为准。
+            prompt = 3 + sum(8 + len(m["content"].encode("utf-8")) for m in request.messages)
+            budget.ensure_available(requested_tokens=prompt + (request.max_tokens or 1))
+            if request.max_tokens is None:
+                remaining = budget.token_budget - budget.token_used - prompt
+                request = replace(request, max_tokens=min(8192, remaining))
 
         failures: list[dict[str, str]] = []
         for index, model in enumerate(models):

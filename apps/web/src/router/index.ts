@@ -18,8 +18,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'dashboard',
         name: 'dashboard',
-        component: () => import('@/views/dashboard/IndexView.vue'),
-        meta: { title: '任务总览' },
+        redirect: '/tasks',
       },
       {
         path: 'projects',
@@ -38,6 +37,12 @@ const routes: RouteRecordRaw[] = [
         name: 'tasks',
         component: () => import('@/views/tasks/IndexView.vue'),
         meta: { title: '任务列表' },
+      },
+      {
+        path: 'tasks/:taskNo',
+        name: 'task-detail',
+        component: () => import('@/views/tasks/DetailView.vue'),
+        meta: { title: '任务详情' },
       },
       {
         path: 'approvals',
