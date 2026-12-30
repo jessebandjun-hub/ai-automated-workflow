@@ -1,0 +1,511 @@
+"""分析闭环编排（P2-8 最小实现，docs/01 第 5 节）。
+
+任务 → 上下文加载（索引 + 快照）→ 检索证据（工具网关）→ Analysis Agent（模型网关）
+→ 证据校验 → 报告 → 交接方案设计。
+
+失败与降级：
+- 上下文加载或分析阶段出现异常：任务转 failed，事件记录阶段与错误码；
+- 证据校验未通过：任务转 failed，不进入方案阶段；
+- 置信度低于阈值：任务转 blocked，等待人工补充；
+- 正常完成：任务转 designing，方案阶段由 P3 接手。
+
+编排器只依赖协议（TaskRepository / ContextStore / SnapshotSink / ProjectDirectory），
+因此可以在没有数据库与模型密钥的环境里跑通闭环。
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Protocol, cast
+
+from packages.common.errors import AppError, InvalidArgumentError, NotFoundError, StateConflictError
+from packages.schemas.agent import DEFAULT_MIN_CONFIDENCE
+from packages.schemas.evidence import Evidence, make_evidence_id
+from services.agents.analysis import ANALYSIS_SPEC, AnalysisOutput
+from services.agents.base import AgentRunner
+from services.agents.evidence import EvidenceReport, verify_evidence
+from services.context.git_provider import GitProvider
+from services.context.indexer import ContextIndexer
+from services.context.snapshot import ContextSnapshot, build_snapshot, snapshot_uuid
+from services.context.store import ContextStore
+from services.model_gateway.budget import TaskBudget
+from services.observability import get_logger
+from services.orchestrator.errors import LoopStepError
+from services.project.ignore_rules import build_path_rules
+from services.project.service import ProjectDirectory, ProjectInfo
+from services.reporting.analysis_report import render_analysis_report
+from services.task.repository import TaskRepository
+from services.task.service import TaskInfo
+from services.task.state_machine import TaskStatus
+from services.tool_gateway.dispatcher import ToolGateway
+from services.tool_gateway.registry import ToolRequest
+
+logger = get_logger("services.orchestrator.analysis_loop")
+
+STAGE_CONTEXT_LOADING = "context_loading"
+STAGE_ANALYZING = "analyzing"
+STAGE_EVIDENCE_VERIFICATION = "evidence_verification"
+MAX_SNIPPET_CHARS = 800
+MAX_RECENT_COMMITS = 10
+
+# 检索关键词：标识符与中文词组
+_TOKEN_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,8}")
+
+
+class SnapshotSink(Protocol):
+    """快照保存与读取；SQL 实现见 services/context/snapshot.py。"""
+
+    async def save(
+        self,
+        *,
+        task_id: uuid.UUID,
+        task_version: int,
+        stage: str,
+        snapshot: ContextSnapshot,
+        payload: dict[str, Any] | None = None,
+    ) -> Any: ...
+
+    async def get_snapshot(self, *, snapshot_id: str) -> ContextSnapshot | None: ...
+
+
+@dataclass(frozen=True)
+class AnalysisLoopDependencies:
+    tasks: TaskRepository
+    projects: ProjectDirectory
+    store: ContextStore
+    snapshots: SnapshotSink
+    gateway: ToolGateway
+    runner: AgentRunner
+    git_factory: Callable[[ProjectInfo], GitProvider]
+    indexer_factory: Callable[[ProjectInfo], ContextIndexer]
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE
+
+
+@dataclass(frozen=True)
+class AnalysisLoopResult:
+    task: TaskInfo
+    snapshot: ContextSnapshot
+    evidence: dict[str, Evidence]
+    tool_calls: int
+    output: AnalysisOutput | None = None
+    verification: EvidenceReport | None = None
+    report: str | None = None
+    token_usage: dict[str, Any] = field(default_factory=dict)
+    agent_run_id: uuid.UUID | None = None
+
+
+def derive_keywords(text: str, *, limit: int = 3) -> list[str]:
+    """从任务文本提取检索关键词：标识符与中文词组，去重后按出现顺序截断。"""
+    keywords: list[str] = []
+    for token in _TOKEN_PATTERN.findall(text):
+        if token not in keywords:
+            keywords.append(token)
+        if len(keywords) >= limit:
+            break
+    return keywords
+
+
+class AnalysisLoop:
+    """把任务推进到「分析完成」：产出证据、结论、校验结果与报告。"""
+
+    def __init__(self, dependencies: AnalysisLoopDependencies) -> None:
+        self._deps = dependencies
+
+    async def run(self, *, task_ref: str, actor_id: str | None = None) -> AnalysisLoopResult:
+        task = await self._deps.tasks.get(task_ref)
+        if task.status != TaskStatus.CREATED.value:
+            raise StateConflictError(
+                "只有 created 状态的任务可以进入分析闭环",
+                details={"task_no": task.task_no, "status": task.status},
+            )
+        if task.project_key is None:
+            raise InvalidArgumentError(
+                "任务未关联项目，无法加载上下文", details={"task_no": task.task_no}
+            )
+        project = await self._deps.projects.get(project_key=task.project_key)
+        if project is None:
+            raise NotFoundError("项目不存在", details={"project_key": task.project_key})
+
+        actor = actor_id or "orchestrator"
+        task = await self._deps.tasks.transition(
+            task.task_no,
+            TaskStatus.CONTEXT_LOADING,
+            actor_type="system",
+            actor_id=actor,
+            payload={"project_key": project.project_key},
+        )
+
+        git = self._deps.git_factory(project)
+        rules = build_path_rules(project.context_config)
+        try:
+            await git.sync()
+            commit = await git.resolve_commit(project.default_branch)
+            sync = await self._deps.indexer_factory(project).build(
+                project_id=project.id,
+                branch=project.default_branch,
+                commit=commit,
+                rules=rules,
+            )
+            snapshot = await build_snapshot(
+                git=git,
+                store=self._deps.store,
+                project_id=project.id,
+                branch=project.default_branch,
+                commit=commit,
+                tool_versions={"git": await git.version()},
+            )
+            await self._deps.snapshots.save(
+                task_id=task.id,
+                task_version=task.current_version,
+                stage=STAGE_ANALYZING,
+                snapshot=snapshot,
+            )
+        except Exception as exc:
+            await self._fail(task.task_no, stage=STAGE_CONTEXT_LOADING, exc=exc, actor=actor)
+            raise
+
+        task = await self._deps.tasks.transition(
+            task.task_no,
+            TaskStatus.ANALYZING,
+            actor_type="system",
+            actor_id=actor,
+            snapshot_id=snapshot_uuid(snapshot.snapshot_id),
+            payload={
+                "snapshot_id": snapshot.snapshot_id,
+                "branch": snapshot.branch,
+                "commit": snapshot.commit,
+                "index_versions": snapshot.index_versions,
+                "changed_files": sync.changed_files,
+                "failed_indexes": sync.failed_types,
+            },
+        )
+
+        agent_run_id = uuid.uuid4()
+        evidence: dict[str, Evidence] = {}
+        tool_calls = 0
+        keywords = derive_keywords(f"{task.title} {task.description or ''}") or [task.title.strip()]
+
+        try:
+            # 项目上下文：项目信息 + 文档检索（project Agent 白名单）
+            project_info = await self._call_tool(
+                tool="project_info",
+                agent="project",
+                task=task,
+                project=project,
+                snapshot=snapshot,
+                agent_run_id=agent_run_id,
+                arguments={},
+            )
+            tool_calls += 1
+            for keyword in keywords:
+                result = await self._call_tool(
+                    tool="document_search",
+                    agent="project",
+                    task=task,
+                    project=project,
+                    snapshot=snapshot,
+                    agent_run_id=agent_run_id,
+                    arguments={"keyword": keyword, "max_results": 10},
+                )
+                tool_calls += 1
+                self._collect(evidence, result)
+
+            # 代码证据：关键词、符号定义与提交历史（analysis Agent 白名单）
+            for keyword in keywords:
+                result = await self._call_tool(
+                    tool="code_search",
+                    agent="analysis",
+                    task=task,
+                    project=project,
+                    snapshot=snapshot,
+                    agent_run_id=agent_run_id,
+                    arguments={"keyword": keyword, "max_results": 20},
+                )
+                tool_calls += 1
+                self._collect(evidence, result)
+
+            result = await self._call_tool(
+                tool="symbol_search",
+                agent="analysis",
+                task=task,
+                project=project,
+                snapshot=snapshot,
+                agent_run_id=agent_run_id,
+                arguments={"symbol": keywords[0], "kind": "definition", "max_results": 20},
+            )
+            tool_calls += 1
+            self._collect(evidence, result)
+
+            log_result = await self._call_tool(
+                tool="git_log",
+                agent="analysis",
+                task=task,
+                project=project,
+                snapshot=snapshot,
+                agent_run_id=agent_run_id,
+                arguments={"max_count": MAX_RECENT_COMMITS},
+            )
+            tool_calls += 1
+            self._collect_commits(evidence, log_result)
+
+            agent_result = await self._deps.runner.run(
+                spec=ANALYSIS_SPEC,
+                task_id=task.id,
+                task_version=task.current_version,
+                payload=self._build_payload(
+                    task=task,
+                    project=project,
+                    snapshot=snapshot,
+                    evidence=evidence,
+                    project_info=project_info,
+                    commits=log_result.get("commits", []),
+                ),
+                snapshot_id=snapshot_uuid(snapshot.snapshot_id),
+                privacy_level=project.privacy_level,
+                budget=TaskBudget(token_budget=task.token_budget, token_used=task.token_used),
+            )
+            output = cast(AnalysisOutput, agent_result.output)
+            verification = await verify_evidence(
+                snapshot=snapshot,
+                root=await git.materialize(snapshot.commit),
+                rules=rules,
+                evidence=evidence,
+                outputs=[output],
+                git=git,
+            )
+        except Exception as exc:
+            await self._fail(task.task_no, stage=STAGE_ANALYZING, exc=exc, actor=actor)
+            raise
+
+        token_usage = dict(agent_result.token_usage)
+        task = await self._deps.tasks.record_usage(
+            task.task_no,
+            tokens=int(token_usage.get("total", 0)),
+            cost=Decimal(str(token_usage.get("cost", 0))),
+        )
+
+        if not verification.ok:
+            task = await self._deps.tasks.transition(
+                task.task_no,
+                TaskStatus.FAILED,
+                actor_type="system",
+                actor_id=actor,
+                payload={
+                    "stage": STAGE_EVIDENCE_VERIFICATION,
+                    "error": "证据校验未通过",
+                    "issues": [
+                        {
+                            "evidence_id": issue.evidence_id,
+                            "reason": issue.reason,
+                            "detail": issue.detail,
+                        }
+                        for issue in verification.issues
+                    ],
+                },
+            )
+            return AnalysisLoopResult(
+                task=task,
+                snapshot=snapshot,
+                evidence=evidence,
+                tool_calls=tool_calls,
+                output=output,
+                verification=verification,
+                token_usage=token_usage,
+                agent_run_id=agent_result.run_id,
+            )
+
+        report = render_analysis_report(
+            task=task,
+            snapshot=snapshot,
+            output=output,
+            evidence=evidence,
+            verification=verification,
+        )
+
+        if output.confidence < self._deps.min_confidence:
+            task = await self._deps.tasks.transition(
+                task.task_no,
+                TaskStatus.BLOCKED,
+                actor_type="system",
+                actor_id=actor,
+                payload={
+                    "stage": STAGE_ANALYZING,
+                    "reason": "low_confidence",
+                    "confidence": output.confidence,
+                    "open_questions": output.open_questions,
+                },
+            )
+            return AnalysisLoopResult(
+                task=task,
+                snapshot=snapshot,
+                evidence=evidence,
+                tool_calls=tool_calls,
+                output=output,
+                verification=verification,
+                report=report,
+                token_usage=token_usage,
+                agent_run_id=agent_result.run_id,
+            )
+
+        task = await self._deps.tasks.transition(
+            task.task_no,
+            TaskStatus.DESIGNING,
+            actor_type="system",
+            actor_id=actor,
+            payload={
+                "stage": STAGE_ANALYZING,
+                "facts": len(output.facts),
+                "evidence": len(evidence),
+                "confidence": output.confidence,
+                "report_chars": len(report),
+            },
+        )
+        return AnalysisLoopResult(
+            task=task,
+            snapshot=snapshot,
+            evidence=evidence,
+            tool_calls=tool_calls,
+            output=output,
+            verification=verification,
+            report=report,
+            token_usage=token_usage,
+            agent_run_id=agent_result.run_id,
+        )
+
+    # ------------------------------------------------------------------ 各步骤
+    async def _call_tool(
+        self,
+        *,
+        tool: str,
+        agent: str,
+        task: TaskInfo,
+        project: ProjectInfo,
+        snapshot: ContextSnapshot,
+        agent_run_id: uuid.UUID,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """所有工具调用都经网关；网关拒绝即视为闭环步骤失败。"""
+        response = await self._deps.gateway.call(
+            ToolRequest(
+                tool=tool,
+                task_id=task.task_no,
+                project_id=project.project_key,
+                agent_run_id=str(agent_run_id),
+                agent=agent,
+                snapshot_id=snapshot.snapshot_id,
+                arguments=arguments,
+            )
+        )
+        if not response.success:
+            error = response.error or {}
+            raise LoopStepError(
+                f"工具调用失败：{tool}",
+                details={
+                    "tool": tool,
+                    "agent": agent,
+                    "code": error.get("code"),
+                    "message": error.get("message"),
+                },
+            )
+        return response.result or {}
+
+    @staticmethod
+    def _collect(evidence: dict[str, Evidence], result: Mapping[str, Any]) -> None:
+        for item in result.get("matches", []) or []:
+            if isinstance(item, dict):
+                parsed = Evidence.model_validate(item)
+                evidence.setdefault(parsed.evidence_id, parsed)
+
+    @staticmethod
+    def _collect_commits(evidence: dict[str, Evidence], result: Mapping[str, Any]) -> None:
+        for commit in result.get("commits", []) or []:
+            if not isinstance(commit, dict):
+                continue
+            sha = str(commit.get("sha") or "")
+            if not sha:
+                continue
+            evidence_id = make_evidence_id("git_commit", sha)
+            evidence.setdefault(
+                evidence_id,
+                Evidence(
+                    evidence_id=evidence_id,
+                    type="git_commit",
+                    commit=sha,
+                    note=f"{commit.get('subject', '')}（{commit.get('author', '')}）",
+                ),
+            )
+
+    @staticmethod
+    def _build_payload(
+        *,
+        task: TaskInfo,
+        project: ProjectInfo,
+        snapshot: ContextSnapshot,
+        evidence: Mapping[str, Evidence],
+        project_info: Mapping[str, Any],
+        commits: Any,
+    ) -> dict[str, Any]:
+        return {
+            "task": {
+                "task_no": task.task_no,
+                "title": task.title,
+                "description": task.description,
+                "raw_input": task.raw_input,
+                "priority": task.priority,
+            },
+            "project": {
+                "project_id": project.project_key,
+                "name": project.name,
+                "default_branch": project.default_branch,
+                "tech_stack": project.tech_stack,
+            },
+            "snapshot": {
+                "snapshot_id": snapshot.snapshot_id,
+                "branch": snapshot.branch,
+                "commit": snapshot.commit,
+                "index_versions": snapshot.index_versions,
+            },
+            "project_info": dict(project_info),
+            "evidence": [
+                {
+                    "evidence_id": item.evidence_id,
+                    "type": item.type,
+                    "path": item.path,
+                    "line_start": item.line_start,
+                    "line_end": item.line_end,
+                    "commit": item.commit,
+                    "snippet_hash": item.snippet_hash,
+                    "symbol": item.symbol,
+                    "source": item.source,
+                    "note": item.note,
+                    "snippet": (item.snippet or "")[:MAX_SNIPPET_CHARS],
+                }
+                for item in sorted(evidence.values(), key=lambda value: value.evidence_id)
+            ],
+            "recent_commits": commits,
+            "instructions": (
+                "只能引用 evidence 中的 evidence_id；无证据支撑的结论写入 inferences 并给出 verification。"
+            ),
+        }
+
+    async def _fail(self, task_ref: str, *, stage: str, exc: Exception, actor: str) -> None:
+        """把任务推进到 failed 并记录阶段与错误码；转移本身失败时只记日志。"""
+        if isinstance(exc, AppError):
+            code, message = exc.code, exc.message
+        else:
+            code, message = "INTERNAL_ERROR", repr(exc)
+        logger.error("analysis_loop_failed", stage=stage, task=task_ref, error=code)
+        try:
+            await self._deps.tasks.transition(
+                task_ref,
+                TaskStatus.FAILED,
+                actor_type="system",
+                actor_id=actor,
+                payload={"stage": stage, "error_code": code, "error": message},
+            )
+        except AppError:
+            logger.warning("analysis_loop_fail_transition_skipped", stage=stage, task=task_ref)
