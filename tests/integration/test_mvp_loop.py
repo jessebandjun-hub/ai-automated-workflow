@@ -24,7 +24,12 @@ from mvp_harness import (  # noqa: E402
     build_harness,
 )
 
-from packages.common.errors import StateConflictError, UpstreamError  # noqa: E402
+from packages.common.errors import (  # noqa: E402
+    PermissionDeniedError,
+    StateConflictError,
+    UpstreamError,
+)
+from packages.permissions import PlatformRole, ProjectRole  # noqa: E402
 from packages.schemas.agent import Fact  # noqa: E402
 from packages.schemas.evidence import compute_snippet_hash  # noqa: E402
 from services.agents.analysis import AnalysisOutput  # noqa: E402
@@ -34,6 +39,7 @@ from services.agents.evidence import (  # noqa: E402
     REASON_UNKNOWN_REFERENCE,
     verify_evidence,
 )
+from services.approval import ApprovalAction, ApproverIdentity  # noqa: E402
 from services.context.snapshot import REASON_COMMIT_CHANGED, verify_snapshot  # noqa: E402
 from services.model_gateway.errors import ModelUnavailableError  # noqa: E402
 from services.model_gateway.providers import ProviderResult  # noqa: E402
@@ -92,7 +98,16 @@ async def call_tool(
     )
 
 
-async def test_analysis_loop_reaches_designing_with_verified_evidence(harness: MvpHarness) -> None:
+def approver() -> ApproverIdentity:
+    return ApproverIdentity(
+        external_id="user-002",
+        name="李四",
+        platform_role=PlatformRole.DEVELOPER,
+        project_roles=frozenset({ProjectRole.APPROVER}),
+    )
+
+
+async def test_analysis_loop_reaches_pending_solution_approval(harness: MvpHarness) -> None:
     task_no = await create_task(harness)
     result = await harness.loop.run(task_ref=task_no)
     events = await harness.tasks.list_events(task_no)
@@ -102,8 +117,9 @@ async def test_analysis_loop_reaches_designing_with_verified_evidence(harness: M
         "context_loading",
         "analyzing",
         "designing",
+        "pending_solution_approval",
     ]
-    assert result.task.status == "designing"
+    assert result.task.status == "pending_solution_approval"
     assert result.verification is not None
     assert result.verification.ok
     assert result.verification.checked == len(result.evidence)
@@ -126,8 +142,8 @@ async def test_analysis_loop_reaches_designing_with_verified_evidence(harness: M
 
     assert len(harness.audit.records) == result.tool_calls
     assert all(record.decision == "allow" for record in harness.audit.records)
-    assert len(harness.runs.records) == 1
-    assert harness.runs.records[0].status == "succeeded"
+    assert [record.agent_type for record in harness.runs.records] == ["analysis", "architect"]
+    assert all(record.status == "succeeded" for record in harness.runs.records)
     assert result.task.token_used == int(result.token_usage["total"])
     assert result.task.cost_amount > 0
 
@@ -279,11 +295,13 @@ async def test_graph_orchestration_matches_sequential_loop(harness: MvpHarness) 
         "context_loading",
         "analyzing",
         "designing",
+        "pending_solution_approval",
     ]
-    assert result.task.status == "designing"
+    assert result.task.status == "pending_solution_approval"
     assert result.verification is not None
     assert result.verification.ok
     assert result.report is not None
+    assert result.approval is not None
     assert len(harness.audit.records) == result.tool_calls
 
 
@@ -334,8 +352,9 @@ async def test_resume_after_blocked_reruns_analysis(harness: MvpHarness) -> None
         "blocked",
         "analyzing",
         "designing",
+        "pending_solution_approval",
     ]
-    assert result.task.status == "designing"
+    assert result.task.status == "pending_solution_approval"
     assert result.verification is not None
     assert result.verification.ok
     assert result.task.snapshot_id is not None
@@ -364,7 +383,147 @@ async def test_graph_resume_after_blocked(harness: MvpHarness) -> None:
     harness.provider.confidence = 0.85
     second = await graph.run(task_ref=task_no, resume=True)
 
-    assert second.task.status == "designing"
+    assert second.task.status == "pending_solution_approval"
     assert second.verification is not None
     assert second.verification.ok
     assert second.report is not None
+
+
+async def test_solution_approval_gate_creates_pending_approval(harness: MvpHarness) -> None:
+    """闭环停在方案审批闸门：方案版本落库，审批单绑定方案版本与快照。"""
+    task_no = await create_task(harness)
+    result = await harness.loop.run(task_ref=task_no)
+
+    assert result.task.status == "pending_solution_approval"
+    assert result.task.solution_version == 1
+    assert result.solution is not None
+    assert result.solution.version == 1
+    assert result.solution.snapshot_id == result.task.snapshot_id
+    assert result.solution.content["solution"]["steps"]
+    assert result.approval is not None
+    assert result.approval.decision == "pending"
+    assert result.approval.approval_type == "solution"
+    assert result.approval.solution_id == result.solution.id
+    assert result.approval.solution_version == result.solution.version
+    assert result.approval.snapshot_id == result.solution.snapshot_id
+
+    events = await harness.tasks.list_events(task_no)
+    assert events[-1].to_status == "pending_solution_approval"
+    assert events[-1].payload.get("approval_id") == str(result.approval.id)
+
+
+async def test_solution_approval_is_idempotent_per_solution_version(harness: MvpHarness) -> None:
+    """同一任务同一方案版本重复创建审批单时返回既有审批单，不产生第二条记录。"""
+    task_no = await create_task(harness)
+    result = await harness.loop.run(task_ref=task_no)
+    assert result.approval is not None
+    assert result.solution is not None
+
+    duplicate = await harness.approval_service.create_solution_approval(
+        task_id=result.task.id,
+        task_version=result.task.current_version,
+        solution_id=result.solution.id,
+        solution_version=result.solution.version,
+        snapshot_id=result.solution.snapshot_id,
+        requester_id="user-001",
+    )
+
+    assert duplicate.id == result.approval.id
+    assert len(await harness.approvals.list_for_task(result.task.id)) == 1
+
+
+async def test_approve_moves_task_to_approved(harness: MvpHarness) -> None:
+    task_no = await create_task(harness)
+    result = await harness.loop.run(task_ref=task_no)
+    assert result.approval is not None
+
+    decided = await harness.approval_service.decide(
+        str(result.approval.id),
+        action=ApprovalAction.APPROVE,
+        approver=approver(),
+        comment="方案可行",
+    )
+
+    task = await harness.tasks.get(task_no)
+    events = await harness.tasks.list_events(task_no)
+    assert decided.decision == "approved"
+    assert decided.approver_id == "user-002"
+    assert decided.comment == "方案可行"
+    assert task.status == "approved"
+    assert events[-1].to_status == "approved"
+    assert events[-1].payload.get("approval_id") == str(result.approval.id)
+
+    # 同一审批单的重复动作只生效一次，返回首次结果且不产生新的状态变更
+    again = await harness.approval_service.decide(
+        str(result.approval.id), action=ApprovalAction.APPROVE, approver=approver()
+    )
+    assert again.id == decided.id
+    assert len(await harness.tasks.list_events(task_no)) == len(events)
+
+
+async def test_reject_returns_task_to_designing(harness: MvpHarness) -> None:
+    task_no = await create_task(harness)
+    result = await harness.loop.run(task_ref=task_no)
+    assert result.approval is not None
+
+    decided = await harness.approval_service.decide(
+        str(result.approval.id),
+        action=ApprovalAction.REJECT,
+        approver=approver(),
+        comment="修改范围过大",
+    )
+
+    task = await harness.tasks.get(task_no)
+    events = await harness.tasks.list_events(task_no)
+    assert decided.decision == "rejected"
+    assert task.status == "designing"
+    assert events[-1].to_status == "designing"
+    assert events[-1].payload.get("decision") == "rejected"
+
+
+async def test_leaving_gate_without_approval_record_is_rejected(harness: MvpHarness) -> None:
+    """未经审批记录离开闸门被状态机拒绝（人工取消除外）。"""
+    task_no = await create_task(harness)
+    await harness.loop.run(task_ref=task_no)
+
+    with pytest.raises(StateConflictError):
+        await harness.tasks.transition(
+            task_no, TaskStatus.APPROVED, actor_type="user", actor_id="user-002"
+        )
+    assert (await harness.tasks.get(task_no)).status == "pending_solution_approval"
+
+
+async def test_decide_requires_project_approver_or_platform_admin(harness: MvpHarness) -> None:
+    """审批人来源为项目 approvers + 平台管理员（docs/05 Q-06）；developer 与 maintainer 都无权审批。"""
+    task_no = await create_task(harness)
+    result = await harness.loop.run(task_ref=task_no)
+    assert result.approval is not None
+
+    for identity in (
+        ApproverIdentity(
+            external_id="user-003",
+            name="王五",
+            platform_role=PlatformRole.DEVELOPER,
+            project_roles=frozenset({ProjectRole.DEVELOPER}),
+        ),
+        ApproverIdentity(
+            external_id="user-005",
+            name="钱七",
+            platform_role=PlatformRole.DEVELOPER,
+            project_roles=frozenset({ProjectRole.MAINTAINER}),
+        ),
+    ):
+        with pytest.raises(PermissionDeniedError):
+            await harness.approval_service.decide(
+                str(result.approval.id), action=ApprovalAction.APPROVE, approver=identity
+            )
+    assert (await harness.tasks.get(task_no)).status == "pending_solution_approval"
+
+    admin = ApproverIdentity(
+        external_id="user-004", name="赵六", platform_role=PlatformRole.PLATFORM_ADMIN
+    )
+    decided = await harness.approval_service.decide(
+        str(result.approval.id), action=ApprovalAction.APPROVE, approver=admin
+    )
+    assert decided.decision == "approved"
+    assert (await harness.tasks.get(task_no)).status == "approved"

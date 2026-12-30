@@ -12,6 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.common.config import Settings, get_settings
 from packages.permissions import PlatformPolicy
 from services.agents.base import AgentRunner, SqlAgentRunStore
+from services.approval.repository import ApprovalRepository, SolutionRepository
+from services.approval.service import ApprovalService
+from services.approval.sql import SqlApprovalRepository, SqlSolutionRepository
 from services.context.factory import build_git, build_indexer, build_retriever, build_store
 from services.context.snapshot import SqlSnapshotStore
 from services.model_gateway.gateway import ModelGateway
@@ -39,6 +42,8 @@ def build_sql_dependencies(
     """
     config = settings or get_settings()
     tasks: TaskRepository = TaskService(session)
+    solutions: SolutionRepository = SqlSolutionRepository(session)
+    approvals: ApprovalRepository = SqlApprovalRepository(session)
     projects = SqlProjectDirectory(session)
     store = build_store(session)
     snapshots = SqlSnapshotStore(session)
@@ -78,4 +83,6 @@ def build_sql_dependencies(
         indexer_factory=lambda project: build_indexer(
             session=session, settings=config, git=build_git(project, config)
         ),
+        solutions=solutions,
+        approvals=ApprovalService(approvals=approvals, tasks=tasks),
     )

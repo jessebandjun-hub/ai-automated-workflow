@@ -418,6 +418,33 @@ class TaskService:
         await self._session.refresh(task)
         return _to_info(task, project, creator)
 
+    async def bump_solution_version(
+        self, task_ref: str, *, expected_version: int | None = None
+    ) -> TaskInfo:
+        """方案版本 +1（乐观锁）；任务状态不变。"""
+        task, project, creator = await self._load(task_ref)
+        version = task.version if expected_version is None else expected_version
+        result = cast(
+            "CursorResult[Any]",
+            await self._session.execute(
+                update(Task)
+                .where(Task.id == task.id, Task.version == version)
+                .values(
+                    solution_version=Task.solution_version + 1,
+                    version=version + 1,
+                    updated_at=func.now(),
+                )
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        if result.rowcount != 1:
+            raise StateConflictError(
+                "任务状态已被并发修改，请重试",
+                details={"task_no": task.task_no, "version": task.version},
+            )
+        await self._session.refresh(task)
+        return _to_info(task, project, creator)
+
     async def bind_snapshot(
         self, task_ref: str, *, snapshot_id: uuid.UUID, expected_version: int | None = None
     ) -> TaskInfo:

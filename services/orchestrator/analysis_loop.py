@@ -1,16 +1,17 @@
 """分析闭环编排（P2-8）：步骤化实现，顺序执行与 LangGraph 编排共用同一套步骤。
 
 任务 → 上下文加载（索引 + 快照）→ 检索证据（工具网关）→ Analysis Agent（模型网关）
-→ 证据校验 → 报告 → 交接方案设计。
+→ 证据校验 → 报告 → Architect Agent 方案设计（P3-1）→ 方案审批闸门（P3-4）。
 
 失败与降级：
 - 上下文加载或分析阶段出现异常：任务转 failed，事件记录阶段与错误码；
 - 证据校验未通过：任务转 failed，不进入方案阶段；
 - 置信度低于阈值：任务转 blocked，等待人工补充；
-- 正常完成：任务转 designing，方案阶段由 P3 接手。
+- 方案设计或创建审批单出现异常：任务转 failed，事件记录阶段与错误码；
+- 正常完成：任务转 pending_solution_approval，等待人工审批。
 
-编排器只依赖协议（TaskRepository / ContextStore / SnapshotSink / ProjectDirectory），
-因此可以在没有数据库与模型密钥的环境里跑通闭环。
+编排器只依赖协议（TaskRepository / ContextStore / SnapshotSink / ProjectDirectory /
+SolutionRepository / ApprovalService），因此可以在没有数据库与模型密钥的环境里跑通闭环。
 """
 
 from __future__ import annotations
@@ -26,8 +27,11 @@ from packages.common.errors import AppError, InvalidArgumentError, NotFoundError
 from packages.schemas.agent import DEFAULT_MIN_CONFIDENCE
 from packages.schemas.evidence import Evidence, make_evidence_id
 from services.agents.analysis import ANALYSIS_SPEC, AnalysisOutput
+from services.agents.architect import ARCHITECT_SPEC, ArchitectOutput
 from services.agents.base import AgentRunner
 from services.agents.evidence import EvidenceReport, verify_evidence
+from services.approval.repository import ApprovalInfo, SolutionInfo, SolutionRepository
+from services.approval.service import STAGE_SOLUTION_APPROVAL, ApprovalService
 from services.context.git_provider import GitProvider
 from services.context.indexer import ContextIndexer, SyncResult
 from services.context.snapshot import ContextSnapshot, build_snapshot, snapshot_uuid
@@ -49,6 +53,7 @@ logger = get_logger("services.orchestrator.analysis_loop")
 STAGE_CONTEXT_LOADING = "context_loading"
 STAGE_ANALYZING = "analyzing"
 STAGE_EVIDENCE_VERIFICATION = "evidence_verification"
+STAGE_DESIGNING = "designing"
 MAX_SNIPPET_CHARS = 800
 MAX_RECENT_COMMITS = 10
 
@@ -82,6 +87,8 @@ class AnalysisLoopDependencies:
     runner: AgentRunner
     git_factory: Callable[[ProjectInfo], GitProvider]
     indexer_factory: Callable[[ProjectInfo], ContextIndexer]
+    solutions: SolutionRepository
+    approvals: ApprovalService
     min_confidence: float = DEFAULT_MIN_CONFIDENCE
 
 
@@ -96,6 +103,8 @@ class AnalysisLoopResult:
     report: str | None = None
     token_usage: dict[str, Any] = field(default_factory=dict)
     agent_run_id: uuid.UUID | None = None
+    solution: SolutionInfo | None = None
+    approval: ApprovalInfo | None = None
 
 
 @dataclass
@@ -118,6 +127,22 @@ class LoopContext:
     report: str | None = None
     token_usage: dict[str, Any] = field(default_factory=dict)
     agent_run_id: uuid.UUID | None = None
+    design: ArchitectOutput | None = None
+    design_run_id: uuid.UUID | None = None
+    solution: SolutionInfo | None = None
+    approval: ApprovalInfo | None = None
+
+
+def _merge_usage(base: Mapping[str, Any], extra: Mapping[str, Any]) -> dict[str, Any]:
+    """合并多轮 Agent 用量：数值项累加，其余以最新一次为准。"""
+    merged: dict[str, Any] = dict(base)
+    for key, value in extra.items():
+        current = merged.get(key, 0)
+        if isinstance(value, int | float) and isinstance(current, int | float):
+            merged[key] = current + value
+        else:
+            merged[key] = value
+    return merged
 
 
 def derive_keywords(text: str, *, limit: int = 3) -> list[str]:
@@ -132,9 +157,9 @@ def derive_keywords(text: str, *, limit: int = 3) -> list[str]:
 
 
 class AnalysisLoop:
-    """把任务推进到「分析完成」：产出证据、结论、校验结果与报告。
+    """把任务推进到「方案待审批」：产出证据、结论、校验结果、报告、方案版本与审批单。
 
-    步骤（prepare / load_context / analyze / finalize）可单独调用，
+    步骤（prepare / load_context / analyze / finalize / design / request_approval）可单独调用，
     供 LangGraph 编排（services/orchestrator/graph.py）作为节点复用。
     """
 
@@ -146,7 +171,11 @@ class AnalysisLoop:
         context = await self.prepare(task_ref=task_ref, actor_id=actor_id)
         await self.load_context(context)
         await self.analyze(context)
-        return await self.finalize(context)
+        result = await self.finalize(context)
+        if result.task.status != TaskStatus.DESIGNING.value:
+            return result
+        await self.design(context)
+        return await self.request_approval(context)
 
     # ------------------------------------------------------------------ 步骤
     async def prepare(self, *, task_ref: str, actor_id: str | None = None) -> LoopContext:
@@ -369,6 +398,109 @@ class AnalysisLoop:
         )
         return self._result(context)
 
+    async def design(self, context: LoopContext) -> None:
+        """调 Architect Agent 产出方案，并落一条方案版本（任务 solution_version +1）。"""
+        snapshot = self._require_snapshot(context)
+        task = context.task
+        output = context.output
+        if output is None or context.verification is None:
+            raise LoopStepError("分析步骤尚未完成", details={"task": context.task_ref})
+        if task.status != TaskStatus.DESIGNING.value:
+            raise StateConflictError(
+                "只有 designing 状态的任务可以生成方案",
+                details={"task_no": task.task_no, "status": task.status},
+            )
+
+        try:
+            agent_result = await self._deps.runner.run(
+                spec=ARCHITECT_SPEC,
+                task_id=task.id,
+                task_version=task.current_version,
+                payload=self._build_design_payload(
+                    task=task,
+                    project=context.project,
+                    snapshot=snapshot,
+                    output=output,
+                    evidence=context.evidence,
+                ),
+                snapshot_id=snapshot_uuid(snapshot.snapshot_id),
+                privacy_level=context.project.privacy_level,
+                budget=TaskBudget(token_budget=task.token_budget, token_used=task.token_used),
+            )
+            design = cast(ArchitectOutput, agent_result.output)
+            context.task = await self._deps.tasks.record_usage(
+                context.task_ref,
+                tokens=int(agent_result.token_usage.get("total", 0)),
+                cost=Decimal(str(agent_result.token_usage.get("cost", 0))),
+            )
+            # 方案版本 +1 与方案落库都带乐观锁，任务状态保持 designing
+            context.task = await self._deps.tasks.bump_solution_version(
+                context.task_ref, expected_version=context.task.version
+            )
+            solution = await self._deps.solutions.create(
+                task_id=context.task.id,
+                version=context.task.solution_version,
+                agent_run_id=agent_result.run_id,
+                snapshot_id=snapshot_uuid(snapshot.snapshot_id),
+                content=design.model_dump(mode="json"),
+                context_snapshot=snapshot.to_payload(),
+                confidence=design.confidence,
+                risk_level=design.solution.risk_level,
+            )
+        except Exception as exc:
+            await self._fail(context.task_ref, stage=STAGE_DESIGNING, exc=exc, actor=context.actor)
+            raise
+
+        context.design = design
+        context.design_run_id = agent_result.run_id
+        context.solution = solution
+        context.token_usage = _merge_usage(context.token_usage, agent_result.token_usage)
+
+    async def request_approval(self, context: LoopContext) -> AnalysisLoopResult:
+        """创建方案审批单（幂等）并把任务转入 pending_solution_approval。"""
+        solution = context.solution
+        if solution is None:
+            raise LoopStepError("方案尚未生成", details={"task": context.task_ref})
+        task = context.task
+
+        try:
+            approval = await self._deps.approvals.create_solution_approval(
+                task_id=task.id,
+                task_version=task.current_version,
+                solution_id=solution.id,
+                solution_version=solution.version,
+                snapshot_id=solution.snapshot_id,
+                requester_id=task.creator_external_id or context.actor,
+            )
+            context.task = await self._deps.tasks.transition(
+                context.task_ref,
+                TaskStatus.PENDING_SOLUTION_APPROVAL,
+                actor_type="system",
+                actor_id=context.actor,
+                approval_id=str(approval.id),
+                expected_version=task.version,
+                payload={
+                    "stage": STAGE_SOLUTION_APPROVAL,
+                    "approval_id": str(approval.id),
+                    "solution_version": solution.version,
+                    "snapshot_id": str(solution.snapshot_id),
+                    "risk_level": solution.risk_level,
+                    "requires_human_confirmation": (
+                        context.design.requires_human_confirmation
+                        if context.design is not None
+                        else None
+                    ),
+                },
+            )
+        except Exception as exc:
+            await self._fail(
+                context.task_ref, stage=STAGE_SOLUTION_APPROVAL, exc=exc, actor=context.actor
+            )
+            raise
+
+        context.approval = approval
+        return self._result(context)
+
     async def resume_prepare(self, *, task_ref: str, actor_id: str | None = None) -> LoopContext:
         """断点续跑的准备步骤：任务须已由人工恢复到 analyzing。
 
@@ -413,10 +545,14 @@ class AnalysisLoop:
         return context
 
     async def resume(self, *, task_ref: str, actor_id: str | None = None) -> AnalysisLoopResult:
-        """断点续跑：重新加载上下文后重跑分析与校验。"""
+        """断点续跑：重新加载上下文后重跑分析、校验、方案设计与审批闸门。"""
         context = await self.resume_prepare(task_ref=task_ref, actor_id=actor_id)
         await self.analyze(context)
-        return await self.finalize(context)
+        result = await self.finalize(context)
+        if result.task.status != TaskStatus.DESIGNING.value:
+            return result
+        await self.design(context)
+        return await self.request_approval(context)
 
     async def _prepare_context(self, context: LoopContext) -> tuple[ContextSnapshot, SyncResult]:
         """同步仓库、增量索引、生成并保存快照；不做状态转移。"""
@@ -504,14 +640,8 @@ class AnalysisLoop:
             )
 
     @staticmethod
-    def _build_payload(
-        *,
-        task: TaskInfo,
-        project: ProjectInfo,
-        snapshot: ContextSnapshot,
-        evidence: Mapping[str, Evidence],
-        project_info: Mapping[str, Any],
-        commits: Any,
+    def _base_payload(
+        *, task: TaskInfo, project: ProjectInfo, snapshot: ContextSnapshot
     ) -> dict[str, Any]:
         return {
             "task": {
@@ -533,26 +663,63 @@ class AnalysisLoop:
                 "commit": snapshot.commit,
                 "index_versions": snapshot.index_versions,
             },
+        }
+
+    @staticmethod
+    def _evidence_payload(evidence: Mapping[str, Evidence]) -> list[dict[str, Any]]:
+        return [
+            {
+                "evidence_id": item.evidence_id,
+                "type": item.type,
+                "path": item.path,
+                "line_start": item.line_start,
+                "line_end": item.line_end,
+                "commit": item.commit,
+                "snippet_hash": item.snippet_hash,
+                "symbol": item.symbol,
+                "source": item.source,
+                "note": item.note,
+                "snippet": (item.snippet or "")[:MAX_SNIPPET_CHARS],
+            }
+            for item in sorted(evidence.values(), key=lambda value: value.evidence_id)
+        ]
+
+    @staticmethod
+    def _build_payload(
+        *,
+        task: TaskInfo,
+        project: ProjectInfo,
+        snapshot: ContextSnapshot,
+        evidence: Mapping[str, Evidence],
+        project_info: Mapping[str, Any],
+        commits: Any,
+    ) -> dict[str, Any]:
+        return {
+            **AnalysisLoop._base_payload(task=task, project=project, snapshot=snapshot),
             "project_info": dict(project_info),
-            "evidence": [
-                {
-                    "evidence_id": item.evidence_id,
-                    "type": item.type,
-                    "path": item.path,
-                    "line_start": item.line_start,
-                    "line_end": item.line_end,
-                    "commit": item.commit,
-                    "snippet_hash": item.snippet_hash,
-                    "symbol": item.symbol,
-                    "source": item.source,
-                    "note": item.note,
-                    "snippet": (item.snippet or "")[:MAX_SNIPPET_CHARS],
-                }
-                for item in sorted(evidence.values(), key=lambda value: value.evidence_id)
-            ],
+            "evidence": AnalysisLoop._evidence_payload(evidence),
             "recent_commits": commits,
             "instructions": (
                 "只能引用 evidence 中的 evidence_id；无证据支撑的结论写入 inferences 并给出 verification。"
+            ),
+        }
+
+    @staticmethod
+    def _build_design_payload(
+        *,
+        task: TaskInfo,
+        project: ProjectInfo,
+        snapshot: ContextSnapshot,
+        output: AnalysisOutput,
+        evidence: Mapping[str, Evidence],
+    ) -> dict[str, Any]:
+        return {
+            **AnalysisLoop._base_payload(task=task, project=project, snapshot=snapshot),
+            "analysis": output.model_dump(mode="json"),
+            "evidence": AnalysisLoop._evidence_payload(evidence),
+            "instructions": (
+                "只能引用 evidence 中的 evidence_id；修改范围必须可枚举，"
+                "并给出影响范围、风险、回滚方式与测试策略。"
             ),
         }
 
@@ -581,6 +748,8 @@ class AnalysisLoop:
             report=context.report,
             token_usage=dict(context.token_usage),
             agent_run_id=context.agent_run_id,
+            solution=context.solution,
+            approval=context.approval,
         )
 
     async def _fail(self, task_ref: str, *, stage: str, exc: Exception, actor: str) -> None:

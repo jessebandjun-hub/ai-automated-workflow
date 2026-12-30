@@ -1,7 +1,7 @@
 """MVP 闭环验证的装配：真实临时 Git 仓库 + 真实 ripgrep + 内存持久化 + 脚本化模型。
 
 不依赖 PostgreSQL、Qdrant 与模型密钥，用于在本地把
-「任务 → 上下文快照 → 检索证据 → 分析 → 证据校验 → 报告」整条链路跑通。
+「任务 → 上下文快照 → 检索证据 → 分析 → 证据校验 → 报告 → 方案 → 审批单」整条链路跑通。
 生产实现与本文件的差别只在持久化与模型提供方，编排与校验逻辑完全复用。
 """
 
@@ -21,6 +21,8 @@ from packages.permissions import PlatformPolicy
 from packages.schemas.agent import DEFAULT_MIN_CONFIDENCE
 from services.agents.base import AgentRunner
 from services.agents.memory import InMemoryAgentRunStore
+from services.approval.memory import InMemoryApprovalRepository, InMemorySolutionRepository
+from services.approval.service import ApprovalService
 from services.context.code_search import CodeSearcher
 from services.context.document_loader import DocumentLoader
 from services.context.embeddings import NullVectorStore
@@ -138,7 +140,7 @@ class ProjectDirectory:
 
 
 class ScriptedAnalysisProvider:
-    """脚本化模型：按输入证据生成合规的 AnalysisOutput，用于无模型密钥的验证。
+    """脚本化模型：按输入生成合规的 AnalysisOutput 与 ArchitectOutput，用于无模型密钥的验证。
 
     unknown_reference=True 时故意引用不存在的证据，用于验证证据校验会拦住编造引用。
     """
@@ -165,6 +167,11 @@ class ScriptedAnalysisProvider:
     ) -> ProviderResult:
         self.calls += 1
         payload = _extract_payload(messages)
+        if "analysis" in payload:
+            return self._architect(model=model, payload=payload)
+        return self._analysis(model=model, payload=payload)
+
+    def _analysis(self, *, model: ModelSpec, payload: dict[str, Any]) -> ProviderResult:
         evidence = payload.get("evidence", [])
         task = payload.get("task", {})
         snapshot = payload.get("snapshot", {})
@@ -209,6 +216,67 @@ class ScriptedAnalysisProvider:
         return ProviderResult(
             content=json.dumps(output, ensure_ascii=False),
             usage=TokenUsage(prompt=120, completion=80),
+            model_name=model.name,
+            provider=model.provider,
+            duration_ms=5,
+        )
+
+    def _architect(self, *, model: ModelSpec, payload: dict[str, Any]) -> ProviderResult:
+        evidence = payload.get("evidence", [])
+        task = payload.get("task", {})
+        snapshot = payload.get("snapshot", {})
+
+        usable = [item for item in evidence if item.get("type") != "git_commit"]
+        chosen = usable[: self._max_facts] or evidence[:1]
+        target = next((item.get("path") for item in chosen if item.get("path")), "src/app.py")
+        output = {
+            "agent": "architect",
+            "task_id": task.get("task_no", "TASK-1001"),
+            "snapshot_id": snapshot.get("snapshot_id", "snap_unknown"),
+            "summary": f"围绕 {task.get('title', '任务')} 的技术方案（脚本化模型）",
+            "facts": [
+                {
+                    "statement": (
+                        f"{item.get('path') or item.get('note') or item.get('evidence_id')} "
+                        "是方案修改范围的现状依据"
+                    ),
+                    "evidence_refs": [item["evidence_id"]],
+                }
+                for item in chosen
+            ],
+            "inferences": [],
+            "open_questions": [],
+            "confidence": self.confidence,
+            "solution": {
+                "overview": "为 handler 增加超时与兜底返回",
+                "approach": "minimal_change",
+                "files_to_modify": [
+                    {"path": target, "change_type": "modify", "reason": "补充超时与兜底逻辑"}
+                ],
+                "steps": [
+                    {"order": 1, "action": "补充超时与兜底返回", "target": target},
+                    {"order": 2, "action": "补充覆盖超时分支的单元测试", "target": target},
+                ],
+                "impact": {
+                    "scope": f"仅 {target}",
+                    "compatibility": "不改变既有接口签名",
+                    "performance": "无明显影响",
+                    "security": "无新增风险",
+                },
+                "test_strategy": {
+                    "unit": ["覆盖超时与兜底分支"],
+                    "integration": [],
+                    "manual": ["回归超时场景"],
+                },
+                "risk_level": "low",
+                "risks": [{"item": "兜底返回值可能掩盖下游异常", "mitigation": "记录日志并告警"}],
+                "rollback": "回退本次提交即可恢复原行为",
+            },
+            "requires_human_confirmation": True,
+        }
+        return ProviderResult(
+            content=json.dumps(output, ensure_ascii=False),
+            usage=TokenUsage(prompt=150, completion=120),
             model_name=model.name,
             provider=model.provider,
             duration_ms=5,
@@ -260,6 +328,9 @@ class MvpHarness:
     gateway: ToolGateway
     provider: ScriptedAnalysisProvider
     loop: AnalysisLoop
+    solutions: InMemorySolutionRepository
+    approvals: InMemoryApprovalRepository
+    approval_service: ApprovalService
 
 
 def build_harness(
@@ -319,6 +390,9 @@ def build_harness(
         store=runs,
     )
     tasks = InMemoryTaskRepository({project.project_key: project})
+    solutions = InMemorySolutionRepository()
+    approvals = InMemoryApprovalRepository()
+    approval_service = ApprovalService(approvals=approvals, tasks=tasks)
     loop = AnalysisLoop(
         AnalysisLoopDependencies(
             tasks=tasks,
@@ -329,6 +403,8 @@ def build_harness(
             runner=runner,
             git_factory=lambda _project: git,
             indexer_factory=lambda _project: indexer,
+            solutions=solutions,
+            approvals=approval_service,
             min_confidence=min_confidence,
         )
     )
@@ -344,4 +420,7 @@ def build_harness(
         gateway=gateway,
         provider=scripted,
         loop=loop,
+        solutions=solutions,
+        approvals=approvals,
+        approval_service=approval_service,
     )

@@ -18,6 +18,7 @@ from packages.common.errors import AppError
 from services.observability import get_logger
 from services.orchestrator.analysis_loop import AnalysisLoop, AnalysisLoopResult, LoopContext
 from services.orchestrator.errors import LoopStepError
+from services.task.state_machine import TaskStatus
 
 logger = get_logger("services.orchestrator.graph")
 
@@ -26,9 +27,12 @@ NODE_RESUME_CONTEXT = "resume_context"
 NODE_LOAD_CONTEXT = "load_context"
 NODE_ANALYZE = "analyze"
 NODE_FINALIZE = "finalize"
+NODE_DESIGN = "design"
+NODE_REQUEST_APPROVAL = "request_approval"
 NODE_FAIL = "fail"
 ROUTE_CONTINUE = "continue"
 ROUTE_FAIL = "fail"
+ROUTE_END = "end"
 
 
 class GraphState(TypedDict, total=False):
@@ -71,8 +75,16 @@ def _entry_route(state: GraphState) -> str:
     return NODE_RESUME_CONTEXT if state.get("resume") else NODE_PREPARE
 
 
+def _finalize_route(state: GraphState) -> str:
+    """finalize 之后：失败转 fail；只有任务进入 designing 才继续方案设计与审批闸门。"""
+    if state.get("error"):
+        return ROUTE_FAIL
+    return NODE_DESIGN if state.get("final_status") == TaskStatus.DESIGNING.value else ROUTE_END
+
+
 class AnalysisGraph:
-    """状态图：prepare → load_context → analyze → finalize，任一步失败即转 fail。"""
+    """状态图：prepare → load_context → analyze → finalize → design → request_approval，
+    任一步失败即转 fail。"""
 
     def __init__(
         self,
@@ -121,6 +133,8 @@ class AnalysisGraph:
         graph.add_node(NODE_LOAD_CONTEXT, self._load_context)
         graph.add_node(NODE_ANALYZE, self._analyze)
         graph.add_node(NODE_FINALIZE, self._finalize)
+        graph.add_node(NODE_DESIGN, self._design)
+        graph.add_node(NODE_REQUEST_APPROVAL, self._request_approval)
         graph.add_node(NODE_FAIL, self._fail)
 
         graph.add_conditional_edges(
@@ -140,7 +154,15 @@ class AnalysisGraph:
         graph.add_conditional_edges(
             NODE_ANALYZE, _route, {ROUTE_CONTINUE: NODE_FINALIZE, ROUTE_FAIL: NODE_FAIL}
         )
-        graph.add_edge(NODE_FINALIZE, END)
+        graph.add_conditional_edges(
+            NODE_FINALIZE,
+            _finalize_route,
+            {NODE_DESIGN: NODE_DESIGN, ROUTE_END: END, ROUTE_FAIL: NODE_FAIL},
+        )
+        graph.add_conditional_edges(
+            NODE_DESIGN, _route, {ROUTE_CONTINUE: NODE_REQUEST_APPROVAL, ROUTE_FAIL: NODE_FAIL}
+        )
+        graph.add_edge(NODE_REQUEST_APPROVAL, END)
         graph.add_edge(NODE_FAIL, END)
         return graph.compile(checkpointer=checkpointer)
 
@@ -201,6 +223,28 @@ class AnalysisGraph:
         except Exception as exc:
             return self._record_error(runtime, NODE_FINALIZE, exc)
         return {"stage": NODE_FINALIZE, "error": None, "final_status": runtime.result.task.status}
+
+    async def _design(self, state: GraphState, config: RunnableConfig) -> GraphState:
+        runtime = _runtime_of(config)
+        context = self._require_context(runtime)
+        try:
+            await self._loop.design(context)
+        except Exception as exc:
+            return self._record_error(runtime, NODE_DESIGN, exc)
+        return {"stage": NODE_DESIGN, "error": None}
+
+    async def _request_approval(self, state: GraphState, config: RunnableConfig) -> GraphState:
+        runtime = _runtime_of(config)
+        context = self._require_context(runtime)
+        try:
+            runtime.result = await self._loop.request_approval(context)
+        except Exception as exc:
+            return self._record_error(runtime, NODE_REQUEST_APPROVAL, exc)
+        return {
+            "stage": NODE_REQUEST_APPROVAL,
+            "error": None,
+            "final_status": runtime.result.task.status,
+        }
 
     async def _fail(self, state: GraphState, config: RunnableConfig) -> GraphState:
         """失败节点：任务已由步骤转 failed，这里只记录日志。"""

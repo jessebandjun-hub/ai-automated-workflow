@@ -15,6 +15,7 @@ from typing import Any
 
 from mvp_harness import MvpHarness, ScriptedAnalysisProvider, append_commit, build_harness
 
+from packages.permissions import PlatformRole, ProjectRole
 from packages.schemas.agent import Fact
 from packages.schemas.evidence import compute_snippet_hash
 from services.agents.analysis import AnalysisOutput
@@ -24,6 +25,7 @@ from services.agents.evidence import (
     REASON_UNKNOWN_REFERENCE,
     verify_evidence,
 )
+from services.approval import ApprovalAction, ApproverIdentity
 from services.context.snapshot import REASON_COMMIT_CHANGED, verify_snapshot
 from services.project.ignore_rules import build_path_rules
 from services.tool_gateway.errors import (
@@ -35,6 +37,12 @@ from services.tool_gateway.registry import ToolRequest
 
 TASK_TITLE = "handler 超时问题"
 TASK_DESCRIPTION = "线上反馈 handler 偶发超时，需要定位根因"
+APPROVER = ApproverIdentity(
+    external_id="user-002",
+    name="李四",
+    platform_role=PlatformRole.DEVELOPER,
+    project_roles=frozenset({ProjectRole.APPROVER}),
+)
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -89,7 +97,7 @@ async def main() -> int:
 
         # ---------------------------------------------------------- 主路径
         print("=" * 72)
-        print("1. 闭环主路径：任务 → 上下文 → 证据 → 分析 → 校验 → 报告 → 交接方案设计")
+        print("1. 闭环主路径：任务 → 上下文 → 证据 → 分析 → 校验 → 报告 → 方案 → 审批闸门")
         print("=" * 72)
         harness = build_harness(root / "happy")
         task_no = await create_task(harness)
@@ -103,6 +111,10 @@ async def main() -> int:
         print(f"索引版本：{result.snapshot.index_versions}")
         print(f"工具调用：{result.tool_calls} 次，证据 {len(result.evidence)} 条")
         print(f"token 用量：{result.token_usage}")
+        if result.solution is not None:
+            print(f"方案版本：v{result.solution.version}（风险等级 {result.solution.risk_level}）")
+        if result.approval is not None:
+            print(f"审批单：{result.approval.id}（{result.approval.decision}）")
         print()
         print("证据清单：")
         for evidence_id in sorted(result.evidence):
@@ -123,7 +135,14 @@ async def main() -> int:
         checks.append(
             check(
                 "状态轨迹符合状态机",
-                trail == ["created", "context_loading", "analyzing", "designing"],
+                trail
+                == [
+                    "created",
+                    "context_loading",
+                    "analyzing",
+                    "designing",
+                    "pending_solution_approval",
+                ],
                 " → ".join(str(status) for status in trail),
             )
         )
@@ -190,12 +209,13 @@ async def main() -> int:
         checks.append(
             check(
                 "Agent Run 落库且用量累计到任务",
-                len(harness.runs.records) == 1
-                and harness.runs.records[0].status == "succeeded"
+                len(harness.runs.records) == 2
+                and all(record.status == "succeeded" for record in harness.runs.records)
                 and result.task.token_used == int(result.token_usage.get("total", 0))
                 and result.task.token_used > 0
                 and result.task.cost_amount > 0,
-                f"token_used={result.task.token_used} cost={result.task.cost_amount}",
+                f"runs={len(harness.runs.records)} token_used={result.task.token_used} "
+                f"cost={result.task.cost_amount}",
             )
         )
 
@@ -384,6 +404,62 @@ async def main() -> int:
                 f"confidence={cautious_result.output.confidence if cautious_result.output else None}",
             )
         )
+
+        # ---------------------------------------------------------- 方案审批闸门
+        print("=" * 72)
+        print("6. 方案审批闸门：审批单已创建 → approve / reject")
+        print("=" * 72)
+        approval = result.approval
+        solution = result.solution
+        checks.append(
+            check(
+                "审批单已创建并绑定方案版本与快照",
+                approval is not None
+                and solution is not None
+                and approval.decision == "pending"
+                and approval.solution_version == solution.version
+                and approval.snapshot_id == solution.snapshot_id
+                and len(await harness.approvals.list_for_task(result.task.id)) == 1,
+                f"approval={approval.id if approval else None} "
+                f"solution_version={approval.solution_version if approval else None}",
+            )
+        )
+
+        if approval is not None:
+            decided = await harness.approval_service.decide(
+                str(approval.id),
+                action=ApprovalAction.APPROVE,
+                approver=APPROVER,
+                comment="方案可行",
+            )
+            approved_task = await harness.tasks.get(task_no)
+            checks.append(
+                check(
+                    "approve 后任务为 approved",
+                    decided.decision == "approved" and approved_task.status == "approved",
+                    f"status={approved_task.status}",
+                )
+            )
+
+        reject_harness = build_harness(root / "reject")
+        reject_no = await create_task(reject_harness)
+        reject_result = await reject_harness.loop.run(task_ref=reject_no)
+        reject_approval = reject_result.approval
+        if reject_approval is not None:
+            rejected = await reject_harness.approval_service.decide(
+                str(reject_approval.id),
+                action=ApprovalAction.REJECT,
+                approver=APPROVER,
+                comment="修改范围过大",
+            )
+            reject_task = await reject_harness.tasks.get(reject_no)
+            checks.append(
+                check(
+                    "reject 后任务回到 designing",
+                    rejected.decision == "rejected" and reject_task.status == "designing",
+                    f"status={reject_task.status}",
+                )
+            )
 
     print("=" * 72)
     passed = sum(1 for item in checks if item)
