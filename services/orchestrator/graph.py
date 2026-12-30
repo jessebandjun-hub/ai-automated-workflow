@@ -22,6 +22,7 @@ from services.orchestrator.errors import LoopStepError
 logger = get_logger("services.orchestrator.graph")
 
 NODE_PREPARE = "prepare"
+NODE_RESUME_CONTEXT = "resume_context"
 NODE_LOAD_CONTEXT = "load_context"
 NODE_ANALYZE = "analyze"
 NODE_FINALIZE = "finalize"
@@ -35,6 +36,7 @@ class GraphState(TypedDict, total=False):
 
     task_ref: str
     actor_id: str | None
+    resume: bool
     stage: str
     error: str | None
     snapshot_id: str | None
@@ -64,6 +66,11 @@ def _route(state: GraphState) -> str:
     return ROUTE_FAIL if state.get("error") else ROUTE_CONTINUE
 
 
+def _entry_route(state: GraphState) -> str:
+    """入口：续跑走 resume_context（任务已在 analyzing），否则走 prepare。"""
+    return NODE_RESUME_CONTEXT if state.get("resume") else NODE_PREPARE
+
+
 class AnalysisGraph:
     """状态图：prepare → load_context → analyze → finalize，任一步失败即转 fail。"""
 
@@ -76,18 +83,30 @@ class AnalysisGraph:
         self._loop = loop
         self._compiled: Any = self._build(checkpointer)
 
-    async def run(self, *, task_ref: str, actor_id: str | None = None) -> AnalysisLoopResult:
-        """执行编排；步骤失败时任务已由步骤转 failed，异常在图结束后重新抛出。"""
+    async def run(
+        self, *, task_ref: str, actor_id: str | None = None, resume: bool = False
+    ) -> AnalysisLoopResult:
+        """执行编排；步骤失败时任务已由步骤转 failed，异常在图结束后重新抛出。
+
+        resume=True 用于断点续跑：任务已由人工从 blocked 恢复到 analyzing，
+        入口改为 resume_context（重新加载上下文并绑定新快照）。
+        """
         runtime = LoopRuntime(task_ref=task_ref, actor_id=actor_id)
         state: GraphState = {
             "task_ref": task_ref,
             "actor_id": actor_id,
+            "resume": resume,
             "stage": "created",
             "error": None,
         }
         await self._compiled.ainvoke(
             state,
-            config={"configurable": {"thread_id": task_ref, "runtime": runtime}},
+            config={
+                "configurable": {
+                    "thread_id": f"{task_ref}:resume" if resume else task_ref,
+                    "runtime": runtime,
+                }
+            },
         )
         if runtime.error is not None:
             raise runtime.error
@@ -98,14 +117,22 @@ class AnalysisGraph:
     def _build(self, checkpointer: BaseCheckpointSaver[Any] | None) -> Any:
         graph = StateGraph(GraphState)
         graph.add_node(NODE_PREPARE, self._prepare)
+        graph.add_node(NODE_RESUME_CONTEXT, self._resume_context)
         graph.add_node(NODE_LOAD_CONTEXT, self._load_context)
         graph.add_node(NODE_ANALYZE, self._analyze)
         graph.add_node(NODE_FINALIZE, self._finalize)
         graph.add_node(NODE_FAIL, self._fail)
 
-        graph.add_edge(START, NODE_PREPARE)
+        graph.add_conditional_edges(
+            START,
+            _entry_route,
+            {NODE_PREPARE: NODE_PREPARE, NODE_RESUME_CONTEXT: NODE_RESUME_CONTEXT},
+        )
         graph.add_conditional_edges(
             NODE_PREPARE, _route, {ROUTE_CONTINUE: NODE_LOAD_CONTEXT, ROUTE_FAIL: NODE_FAIL}
+        )
+        graph.add_conditional_edges(
+            NODE_RESUME_CONTEXT, _route, {ROUTE_CONTINUE: NODE_ANALYZE, ROUTE_FAIL: NODE_FAIL}
         )
         graph.add_conditional_edges(
             NODE_LOAD_CONTEXT, _route, {ROUTE_CONTINUE: NODE_ANALYZE, ROUTE_FAIL: NODE_FAIL}
@@ -127,6 +154,21 @@ class AnalysisGraph:
         except Exception as exc:
             return self._record_error(runtime, NODE_PREPARE, exc)
         return {"stage": NODE_PREPARE, "error": None}
+
+    async def _resume_context(self, state: GraphState, config: RunnableConfig) -> GraphState:
+        runtime = _runtime_of(config)
+        try:
+            runtime.context = await self._loop.resume_prepare(
+                task_ref=state["task_ref"], actor_id=state.get("actor_id")
+            )
+        except Exception as exc:
+            return self._record_error(runtime, NODE_RESUME_CONTEXT, exc)
+        snapshot = runtime.context.snapshot
+        return {
+            "stage": NODE_RESUME_CONTEXT,
+            "error": None,
+            "snapshot_id": snapshot.snapshot_id if snapshot is not None else None,
+        }
 
     async def _load_context(self, state: GraphState, config: RunnableConfig) -> GraphState:
         runtime = _runtime_of(config)

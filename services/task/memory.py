@@ -212,6 +212,25 @@ class InMemoryTaskRepository:
         self._tasks[task.id] = updated
         return updated
 
+    async def bind_snapshot(
+        self, task_ref: str, *, snapshot_id: uuid.UUID, expected_version: int | None = None
+    ) -> TaskInfo:
+        """续跑时绑定新快照；任务状态不变。"""
+        task = self._tasks[self._resolve(task_ref)]
+        if expected_version is not None and expected_version != task.version:
+            raise StateConflictError(
+                "任务状态已被并发修改，请重试",
+                details={"task_no": task.task_no, "version": task.version},
+            )
+        updated = replace(
+            task,
+            snapshot_id=snapshot_id,
+            version=task.version + 1,
+            updated_at=datetime.now(UTC),
+        )
+        self._tasks[task.id] = updated
+        return updated
+
     # ------------------------------------------------------------------ 内部工具
     def _resolve(self, task_ref: str) -> uuid.UUID:
         try:

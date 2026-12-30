@@ -53,6 +53,10 @@ class TaskRepository(Protocol):
 
     async def record_usage(self, task_ref: str, *, tokens: int, cost: Decimal) -> TaskInfo: ...
 
+    async def bind_snapshot(
+        self, task_ref: str, *, snapshot_id: uuid.UUID, expected_version: int | None = None
+    ) -> TaskInfo: ...
+
     async def list_events(
         self, task_ref: str, *, after_id: int | None = None, limit: int = 100
     ) -> list[TaskEventInfo]: ...

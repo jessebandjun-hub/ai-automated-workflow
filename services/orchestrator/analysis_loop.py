@@ -29,7 +29,7 @@ from services.agents.analysis import ANALYSIS_SPEC, AnalysisOutput
 from services.agents.base import AgentRunner
 from services.agents.evidence import EvidenceReport, verify_evidence
 from services.context.git_provider import GitProvider
-from services.context.indexer import ContextIndexer
+from services.context.indexer import ContextIndexer, SyncResult
 from services.context.snapshot import ContextSnapshot, build_snapshot, snapshot_uuid
 from services.context.store import ContextStore
 from services.model_gateway.budget import TaskBudget
@@ -183,32 +183,8 @@ class AnalysisLoop:
 
     async def load_context(self, context: LoopContext) -> None:
         """同步仓库、增量索引、生成并保存快照，把任务推进到 analyzing。"""
-        project = context.project
-        git = self._deps.git_factory(project)
-        context.git = git
         try:
-            await git.sync()
-            commit = await git.resolve_commit(project.default_branch)
-            sync = await self._deps.indexer_factory(project).build(
-                project_id=project.id,
-                branch=project.default_branch,
-                commit=commit,
-                rules=context.rules,
-            )
-            snapshot = await build_snapshot(
-                git=git,
-                store=self._deps.store,
-                project_id=project.id,
-                branch=project.default_branch,
-                commit=commit,
-                tool_versions={"git": await git.version()},
-            )
-            await self._deps.snapshots.save(
-                task_id=context.task.id,
-                task_version=context.task.current_version,
-                stage=STAGE_ANALYZING,
-                snapshot=snapshot,
-            )
+            snapshot, sync = await self._prepare_context(context)
         except Exception as exc:
             await self._fail(
                 context.task_ref, stage=STAGE_CONTEXT_LOADING, exc=exc, actor=context.actor
@@ -392,6 +368,84 @@ class AnalysisLoop:
             },
         )
         return self._result(context)
+
+    async def resume_prepare(self, *, task_ref: str, actor_id: str | None = None) -> LoopContext:
+        """断点续跑的准备步骤：任务须已由人工恢复到 analyzing。
+
+        重新同步并重建快照（基线可能已变化），绑定新快照但不改变任务状态。
+        """
+        task = await self._deps.tasks.get(task_ref)
+        if task.status != TaskStatus.ANALYZING.value:
+            raise StateConflictError(
+                "只有 analyzing 状态的任务可以续跑（需先由人工从 blocked 恢复）",
+                details={"task_no": task.task_no, "status": task.status},
+            )
+        if task.project_key is None:
+            raise InvalidArgumentError(
+                "任务未关联项目，无法加载上下文", details={"task_no": task.task_no}
+            )
+        project = await self._deps.projects.get(project_key=task.project_key)
+        if project is None:
+            raise NotFoundError("项目不存在", details={"project_key": task.project_key})
+
+        context = LoopContext(
+            task_ref=task.task_no,
+            actor=actor_id or "orchestrator",
+            task=task,
+            project=project,
+            rules=build_path_rules(project.context_config),
+        )
+        try:
+            snapshot, _sync = await self._prepare_context(context)
+        except Exception as exc:
+            await self._fail(
+                task.task_no, stage=STAGE_CONTEXT_LOADING, exc=exc, actor=context.actor
+            )
+            raise
+
+        context.snapshot = snapshot
+        context.task = await self._deps.tasks.bind_snapshot(
+            task.task_no, snapshot_id=snapshot_uuid(snapshot.snapshot_id)
+        )
+        context.keywords = derive_keywords(
+            f"{context.task.title} {context.task.description or ''}"
+        ) or [context.task.title.strip()]
+        return context
+
+    async def resume(self, *, task_ref: str, actor_id: str | None = None) -> AnalysisLoopResult:
+        """断点续跑：重新加载上下文后重跑分析与校验。"""
+        context = await self.resume_prepare(task_ref=task_ref, actor_id=actor_id)
+        await self.analyze(context)
+        return await self.finalize(context)
+
+    async def _prepare_context(self, context: LoopContext) -> tuple[ContextSnapshot, SyncResult]:
+        """同步仓库、增量索引、生成并保存快照；不做状态转移。"""
+        project = context.project
+        git = self._deps.git_factory(project)
+        context.git = git
+        await git.sync()
+        commit = await git.resolve_commit(project.default_branch)
+        sync = await self._deps.indexer_factory(project).build(
+            project_id=project.id,
+            branch=project.default_branch,
+            commit=commit,
+            rules=context.rules,
+        )
+        snapshot = await build_snapshot(
+            git=git,
+            store=self._deps.store,
+            project_id=project.id,
+            branch=project.default_branch,
+            commit=commit,
+            tool_versions={"git": await git.version()},
+        )
+        await self._deps.snapshots.save(
+            task_id=context.task.id,
+            task_version=context.task.current_version,
+            stage=STAGE_ANALYZING,
+            snapshot=snapshot,
+        )
+        return snapshot, sync
 
     # ------------------------------------------------------------------ 各步骤内部工具
     async def _call_tool(

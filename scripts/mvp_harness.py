@@ -150,7 +150,7 @@ class ScriptedAnalysisProvider:
         max_facts: int = 3,
         unknown_reference: bool = False,
     ) -> None:
-        self._confidence = confidence
+        self.confidence = confidence
         self._max_facts = max_facts
         self._unknown_reference = unknown_reference
         self.calls = 0
@@ -200,8 +200,8 @@ class ScriptedAnalysisProvider:
                     "verification": "补充链路耗时监控后复测",
                 }
             ],
-            "open_questions": [] if self._confidence >= 0.6 else ["缺少生产链路耗时数据"],
-            "confidence": self._confidence,
+            "open_questions": [] if self.confidence >= 0.6 else ["缺少生产链路耗时数据"],
+            "confidence": self.confidence,
             "root_cause": "handler 未设置超时与兜底",
             "impact": ["请求可能长时间挂起"],
             "recommended_actions": ["为 handler 增加超时与兜底返回"],

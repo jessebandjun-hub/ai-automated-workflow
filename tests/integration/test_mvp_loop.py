@@ -24,7 +24,7 @@ from mvp_harness import (  # noqa: E402
     build_harness,
 )
 
-from packages.common.errors import UpstreamError  # noqa: E402
+from packages.common.errors import StateConflictError, UpstreamError  # noqa: E402
 from packages.schemas.agent import Fact  # noqa: E402
 from packages.schemas.evidence import compute_snippet_hash  # noqa: E402
 from services.agents.analysis import AnalysisOutput  # noqa: E402
@@ -39,6 +39,7 @@ from services.model_gateway.errors import ModelUnavailableError  # noqa: E402
 from services.model_gateway.providers import ProviderResult  # noqa: E402
 from services.orchestrator.graph import AnalysisGraph  # noqa: E402
 from services.project.ignore_rules import build_path_rules  # noqa: E402
+from services.task.state_machine import TaskStatus  # noqa: E402
 from services.tool_gateway.errors import (  # noqa: E402
     PATH_NOT_AUTHORIZED,
     SNAPSHOT_MISMATCH,
@@ -306,3 +307,64 @@ async def test_graph_marks_task_failed_and_reraises_model_error(harness: MvpHarn
     assert events[-1].payload.get("stage") == "analyzing"
     assert events[-1].payload.get("error_code")
     assert harness.runs.records[-1].status == "failed"
+
+
+async def test_resume_after_blocked_reruns_analysis(harness: MvpHarness) -> None:
+    """低置信度转 blocked；人工补充并恢复到 analyzing 后续跑，重新加载上下文并重跑分析。"""
+    harness.provider.confidence = 0.4
+    task_no = await create_task(harness)
+    blocked = await harness.loop.run(task_ref=task_no)
+    assert blocked.task.status == "blocked"
+
+    await harness.tasks.transition(
+        task_no,
+        TaskStatus.ANALYZING,
+        actor_type="user",
+        actor_id="user-001",
+        payload={"supplement": "已补充链路耗时数据"},
+    )
+    harness.provider.confidence = 0.85
+    result = await harness.loop.resume(task_ref=task_no)
+
+    events = await harness.tasks.list_events(task_no)
+    assert [event.to_status for event in events] == [
+        "created",
+        "context_loading",
+        "analyzing",
+        "blocked",
+        "analyzing",
+        "designing",
+    ]
+    assert result.task.status == "designing"
+    assert result.verification is not None
+    assert result.verification.ok
+    assert result.task.snapshot_id is not None
+
+
+async def test_resume_requires_analyzing_status(harness: MvpHarness) -> None:
+    task_no = await create_task(harness)
+    with pytest.raises(StateConflictError):
+        await harness.loop.resume(task_ref=task_no)
+
+
+async def test_graph_resume_after_blocked(harness: MvpHarness) -> None:
+    harness.provider.confidence = 0.4
+    task_no = await create_task(harness)
+    graph = AnalysisGraph(harness.loop, checkpointer=MemorySaver())
+    first = await graph.run(task_ref=task_no)
+    assert first.task.status == "blocked"
+
+    await harness.tasks.transition(
+        task_no,
+        TaskStatus.ANALYZING,
+        actor_type="user",
+        actor_id="user-001",
+        payload={"supplement": "已补充链路耗时数据"},
+    )
+    harness.provider.confidence = 0.85
+    second = await graph.run(task_ref=task_no, resume=True)
+
+    assert second.task.status == "designing"
+    assert second.verification is not None
+    assert second.verification.ok
+    assert second.report is not None
