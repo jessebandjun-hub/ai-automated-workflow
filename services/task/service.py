@@ -355,6 +355,69 @@ class TaskService:
             payload={"supplement": supplement},
         )
 
+    async def transition(
+        self,
+        task_ref: str,
+        target: TaskStatus,
+        *,
+        actor_type: str,
+        actor_id: str | None = None,
+        agent_run_id: uuid.UUID | None = None,
+        approval_id: str | None = None,
+        snapshot_id: uuid.UUID | None = None,
+        expected_version: int | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> TaskInfo:
+        """通用状态转移（编排器与状态机驱动方使用）：校验状态机后乐观锁更新并写事件。"""
+        task, project, creator = await self._load(task_ref)
+        current = parse_status(task.status)
+        if expected_version is not None and expected_version != task.version:
+            raise StateConflictError(
+                "任务状态已被并发修改，请重试",
+                details={
+                    "task_no": task.task_no,
+                    "status": task.status,
+                    "version": task.version,
+                },
+            )
+        ensure_transition(current, target, approval_id=approval_id)
+        return await self._transition(
+            task,
+            project,
+            creator,
+            target,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            payload=dict(payload or {}),
+            agent_run_id=agent_run_id,
+            snapshot_id=snapshot_id,
+        )
+
+    async def record_usage(self, task_ref: str, *, tokens: int, cost: Decimal) -> TaskInfo:
+        """累计任务级 token 与成本（乐观锁）。"""
+        task, project, creator = await self._load(task_ref)
+        result = cast(
+            "CursorResult[Any]",
+            await self._session.execute(
+                update(Task)
+                .where(Task.id == task.id, Task.version == task.version)
+                .values(
+                    token_used=Task.token_used + max(tokens, 0),
+                    cost_amount=Task.cost_amount + cost,
+                    version=Task.version + 1,
+                    updated_at=func.now(),
+                )
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        if result.rowcount != 1:
+            raise StateConflictError(
+                "任务状态已被并发修改，请重试",
+                details={"task_no": task.task_no, "version": task.version},
+            )
+        await self._session.refresh(task)
+        return _to_info(task, project, creator)
+
     async def _apply_action(
         self,
         task_ref: str,
@@ -388,6 +451,8 @@ class TaskService:
         actor_type: str,
         actor_id: str | None,
         payload: dict[str, Any],
+        agent_run_id: uuid.UUID | None = None,
+        snapshot_id: uuid.UUID | None = None,
     ) -> TaskInfo:
         values: dict[str, Any] = {
             "status": target.value,
@@ -396,6 +461,11 @@ class TaskService:
         }
         if target is TaskStatus.COMPLETED:
             values["completed_at"] = func.now()
+        if snapshot_id is not None:
+            values["snapshot_id"] = snapshot_id
+        error = payload.get("error")
+        if target is TaskStatus.FAILED and isinstance(error, str):
+            values["error_message"] = error
 
         result = cast(
             "CursorResult[Any]",
@@ -428,6 +498,7 @@ class TaskService:
                 to_status=target.value,
                 actor_type=actor_type,
                 actor_id=actor_id,
+                agent_run_id=agent_run_id,
                 payload=payload,
                 trace_id=context.get_trace_id(),
             )

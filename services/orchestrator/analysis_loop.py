@@ -1,4 +1,4 @@
-"""分析闭环编排（P2-8 最小实现，docs/01 第 5 节）。
+"""分析闭环编排（P2-8）：步骤化实现，顺序执行与 LangGraph 编排共用同一套步骤。
 
 任务 → 上下文加载（索引 + 快照）→ 检索证据（工具网关）→ Analysis Agent（模型网关）
 → 证据校验 → 报告 → 交接方案设计。
@@ -35,7 +35,7 @@ from services.context.store import ContextStore
 from services.model_gateway.budget import TaskBudget
 from services.observability import get_logger
 from services.orchestrator.errors import LoopStepError
-from services.project.ignore_rules import build_path_rules
+from services.project.ignore_rules import PathRules, build_path_rules
 from services.project.service import ProjectDirectory, ProjectInfo
 from services.reporting.analysis_report import render_analysis_report
 from services.task.repository import TaskRepository
@@ -98,6 +98,28 @@ class AnalysisLoopResult:
     agent_run_id: uuid.UUID | None = None
 
 
+@dataclass
+class LoopContext:
+    """闭环运行期上下文：跨步骤传递；含不可序列化对象，不进入检查点。"""
+
+    task_ref: str
+    actor: str
+    task: TaskInfo
+    project: ProjectInfo
+    rules: PathRules
+    git: GitProvider | None = None
+    snapshot: ContextSnapshot | None = None
+    evidence: dict[str, Evidence] = field(default_factory=dict)
+    tool_calls: int = 0
+    keywords: list[str] = field(default_factory=list)
+    tool_run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    output: AnalysisOutput | None = None
+    verification: EvidenceReport | None = None
+    report: str | None = None
+    token_usage: dict[str, Any] = field(default_factory=dict)
+    agent_run_id: uuid.UUID | None = None
+
+
 def derive_keywords(text: str, *, limit: int = 3) -> list[str]:
     """从任务文本提取检索关键词：标识符与中文词组，去重后按出现顺序截断。"""
     keywords: list[str] = []
@@ -110,12 +132,25 @@ def derive_keywords(text: str, *, limit: int = 3) -> list[str]:
 
 
 class AnalysisLoop:
-    """把任务推进到「分析完成」：产出证据、结论、校验结果与报告。"""
+    """把任务推进到「分析完成」：产出证据、结论、校验结果与报告。
+
+    步骤（prepare / load_context / analyze / finalize）可单独调用，
+    供 LangGraph 编排（services/orchestrator/graph.py）作为节点复用。
+    """
 
     def __init__(self, dependencies: AnalysisLoopDependencies) -> None:
         self._deps = dependencies
 
     async def run(self, *, task_ref: str, actor_id: str | None = None) -> AnalysisLoopResult:
+        """顺序执行全部步骤。"""
+        context = await self.prepare(task_ref=task_ref, actor_id=actor_id)
+        await self.load_context(context)
+        await self.analyze(context)
+        return await self.finalize(context)
+
+    # ------------------------------------------------------------------ 步骤
+    async def prepare(self, *, task_ref: str, actor_id: str | None = None) -> LoopContext:
+        """校验任务与项目，并把任务推进到 context_loading。"""
         task = await self._deps.tasks.get(task_ref)
         if task.status != TaskStatus.CREATED.value:
             raise StateConflictError(
@@ -138,9 +173,19 @@ class AnalysisLoop:
             actor_id=actor,
             payload={"project_key": project.project_key},
         )
+        return LoopContext(
+            task_ref=task.task_no,
+            actor=actor,
+            task=task,
+            project=project,
+            rules=build_path_rules(project.context_config),
+        )
 
+    async def load_context(self, context: LoopContext) -> None:
+        """同步仓库、增量索引、生成并保存快照，把任务推进到 analyzing。"""
+        project = context.project
         git = self._deps.git_factory(project)
-        rules = build_path_rules(project.context_config)
+        context.git = git
         try:
             await git.sync()
             commit = await git.resolve_commit(project.default_branch)
@@ -148,7 +193,7 @@ class AnalysisLoop:
                 project_id=project.id,
                 branch=project.default_branch,
                 commit=commit,
-                rules=rules,
+                rules=context.rules,
             )
             snapshot = await build_snapshot(
                 git=git,
@@ -159,20 +204,23 @@ class AnalysisLoop:
                 tool_versions={"git": await git.version()},
             )
             await self._deps.snapshots.save(
-                task_id=task.id,
-                task_version=task.current_version,
+                task_id=context.task.id,
+                task_version=context.task.current_version,
                 stage=STAGE_ANALYZING,
                 snapshot=snapshot,
             )
         except Exception as exc:
-            await self._fail(task.task_no, stage=STAGE_CONTEXT_LOADING, exc=exc, actor=actor)
+            await self._fail(
+                context.task_ref, stage=STAGE_CONTEXT_LOADING, exc=exc, actor=context.actor
+            )
             raise
 
-        task = await self._deps.tasks.transition(
-            task.task_no,
+        context.snapshot = snapshot
+        context.task = await self._deps.tasks.transition(
+            context.task_ref,
             TaskStatus.ANALYZING,
             actor_type="system",
-            actor_id=actor,
+            actor_id=context.actor,
             snapshot_id=snapshot_uuid(snapshot.snapshot_id),
             payload={
                 "snapshot_id": snapshot.snapshot_id,
@@ -183,74 +231,60 @@ class AnalysisLoop:
                 "failed_indexes": sync.failed_types,
             },
         )
+        context.keywords = derive_keywords(
+            f"{context.task.title} {context.task.description or ''}"
+        ) or [context.task.title.strip()]
 
-        agent_run_id = uuid.uuid4()
-        evidence: dict[str, Evidence] = {}
-        tool_calls = 0
-        keywords = derive_keywords(f"{task.title} {task.description or ''}") or [task.title.strip()]
+    async def analyze(self, context: LoopContext) -> None:
+        """检索证据（工具网关）→ Analysis Agent（模型网关）→ 证据校验。"""
+        snapshot = self._require_snapshot(context)
+        git = self._require_git(context)
+        project = context.project
+        task = context.task
 
         try:
             # 项目上下文：项目信息 + 文档检索（project Agent 白名单）
             project_info = await self._call_tool(
-                tool="project_info",
-                agent="project",
-                task=task,
-                project=project,
-                snapshot=snapshot,
-                agent_run_id=agent_run_id,
-                arguments={},
+                context, tool="project_info", agent="project", arguments={}
             )
-            tool_calls += 1
-            for keyword in keywords:
+            for keyword in context.keywords:
                 result = await self._call_tool(
+                    context,
                     tool="document_search",
                     agent="project",
-                    task=task,
-                    project=project,
-                    snapshot=snapshot,
-                    agent_run_id=agent_run_id,
                     arguments={"keyword": keyword, "max_results": 10},
                 )
-                tool_calls += 1
-                self._collect(evidence, result)
+                self._collect(context.evidence, result)
 
             # 代码证据：关键词、符号定义与提交历史（analysis Agent 白名单）
-            for keyword in keywords:
+            for keyword in context.keywords:
                 result = await self._call_tool(
+                    context,
                     tool="code_search",
                     agent="analysis",
-                    task=task,
-                    project=project,
-                    snapshot=snapshot,
-                    agent_run_id=agent_run_id,
                     arguments={"keyword": keyword, "max_results": 20},
                 )
-                tool_calls += 1
-                self._collect(evidence, result)
+                self._collect(context.evidence, result)
 
             result = await self._call_tool(
+                context,
                 tool="symbol_search",
                 agent="analysis",
-                task=task,
-                project=project,
-                snapshot=snapshot,
-                agent_run_id=agent_run_id,
-                arguments={"symbol": keywords[0], "kind": "definition", "max_results": 20},
+                arguments={
+                    "symbol": context.keywords[0],
+                    "kind": "definition",
+                    "max_results": 20,
+                },
             )
-            tool_calls += 1
-            self._collect(evidence, result)
+            self._collect(context.evidence, result)
 
             log_result = await self._call_tool(
+                context,
                 tool="git_log",
                 agent="analysis",
-                task=task,
-                project=project,
-                snapshot=snapshot,
-                agent_run_id=agent_run_id,
                 arguments={"max_count": MAX_RECENT_COMMITS},
             )
-            tool_calls += 1
-            self._collect_commits(evidence, log_result)
+            self._collect_commits(context.evidence, log_result)
 
             agent_result = await self._deps.runner.run(
                 spec=ANALYSIS_SPEC,
@@ -260,7 +294,7 @@ class AnalysisLoop:
                     task=task,
                     project=project,
                     snapshot=snapshot,
-                    evidence=evidence,
+                    evidence=context.evidence,
                     project_info=project_info,
                     commits=log_result.get("commits", []),
                 ),
@@ -272,28 +306,40 @@ class AnalysisLoop:
             verification = await verify_evidence(
                 snapshot=snapshot,
                 root=await git.materialize(snapshot.commit),
-                rules=rules,
-                evidence=evidence,
+                rules=context.rules,
+                evidence=context.evidence,
                 outputs=[output],
                 git=git,
             )
         except Exception as exc:
-            await self._fail(task.task_no, stage=STAGE_ANALYZING, exc=exc, actor=actor)
+            await self._fail(context.task_ref, stage=STAGE_ANALYZING, exc=exc, actor=context.actor)
             raise
 
-        token_usage = dict(agent_result.token_usage)
-        task = await self._deps.tasks.record_usage(
-            task.task_no,
-            tokens=int(token_usage.get("total", 0)),
-            cost=Decimal(str(token_usage.get("cost", 0))),
+        context.output = output
+        context.verification = verification
+        context.token_usage = dict(agent_result.token_usage)
+        context.agent_run_id = agent_result.run_id
+
+    async def finalize(self, context: LoopContext) -> AnalysisLoopResult:
+        """累计用量、生成报告，并按校验结果与置信度决定任务去向。"""
+        snapshot = self._require_snapshot(context)
+        output = context.output
+        verification = context.verification
+        if output is None or verification is None:
+            raise LoopStepError("分析步骤尚未完成", details={"task": context.task_ref})
+
+        context.task = await self._deps.tasks.record_usage(
+            context.task_ref,
+            tokens=int(context.token_usage.get("total", 0)),
+            cost=Decimal(str(context.token_usage.get("cost", 0))),
         )
 
         if not verification.ok:
-            task = await self._deps.tasks.transition(
-                task.task_no,
+            context.task = await self._deps.tasks.transition(
+                context.task_ref,
                 TaskStatus.FAILED,
                 actor_type="system",
-                actor_id=actor,
+                actor_id=context.actor,
                 payload={
                     "stage": STAGE_EVIDENCE_VERIFICATION,
                     "error": "证据校验未通过",
@@ -307,31 +353,22 @@ class AnalysisLoop:
                     ],
                 },
             )
-            return AnalysisLoopResult(
-                task=task,
-                snapshot=snapshot,
-                evidence=evidence,
-                tool_calls=tool_calls,
-                output=output,
-                verification=verification,
-                token_usage=token_usage,
-                agent_run_id=agent_result.run_id,
-            )
+            return self._result(context)
 
-        report = render_analysis_report(
-            task=task,
+        context.report = render_analysis_report(
+            task=context.task,
             snapshot=snapshot,
             output=output,
-            evidence=evidence,
+            evidence=context.evidence,
             verification=verification,
         )
 
         if output.confidence < self._deps.min_confidence:
-            task = await self._deps.tasks.transition(
-                task.task_no,
+            context.task = await self._deps.tasks.transition(
+                context.task_ref,
                 TaskStatus.BLOCKED,
                 actor_type="system",
-                actor_id=actor,
+                actor_id=context.actor,
                 payload={
                     "stage": STAGE_ANALYZING,
                     "reason": "low_confidence",
@@ -339,67 +376,40 @@ class AnalysisLoop:
                     "open_questions": output.open_questions,
                 },
             )
-            return AnalysisLoopResult(
-                task=task,
-                snapshot=snapshot,
-                evidence=evidence,
-                tool_calls=tool_calls,
-                output=output,
-                verification=verification,
-                report=report,
-                token_usage=token_usage,
-                agent_run_id=agent_result.run_id,
-            )
+            return self._result(context)
 
-        task = await self._deps.tasks.transition(
-            task.task_no,
+        context.task = await self._deps.tasks.transition(
+            context.task_ref,
             TaskStatus.DESIGNING,
             actor_type="system",
-            actor_id=actor,
+            actor_id=context.actor,
             payload={
                 "stage": STAGE_ANALYZING,
                 "facts": len(output.facts),
-                "evidence": len(evidence),
+                "evidence": len(context.evidence),
                 "confidence": output.confidence,
-                "report_chars": len(report),
+                "report_chars": len(context.report),
             },
         )
-        return AnalysisLoopResult(
-            task=task,
-            snapshot=snapshot,
-            evidence=evidence,
-            tool_calls=tool_calls,
-            output=output,
-            verification=verification,
-            report=report,
-            token_usage=token_usage,
-            agent_run_id=agent_result.run_id,
-        )
+        return self._result(context)
 
-    # ------------------------------------------------------------------ 各步骤
+    # ------------------------------------------------------------------ 各步骤内部工具
     async def _call_tool(
-        self,
-        *,
-        tool: str,
-        agent: str,
-        task: TaskInfo,
-        project: ProjectInfo,
-        snapshot: ContextSnapshot,
-        agent_run_id: uuid.UUID,
-        arguments: dict[str, Any],
+        self, context: LoopContext, *, tool: str, agent: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
         """所有工具调用都经网关；网关拒绝即视为闭环步骤失败。"""
         response = await self._deps.gateway.call(
             ToolRequest(
                 tool=tool,
-                task_id=task.task_no,
-                project_id=project.project_key,
-                agent_run_id=str(agent_run_id),
+                task_id=context.task.task_no,
+                project_id=context.project.project_key,
+                agent_run_id=context.tool_run_id,
                 agent=agent,
-                snapshot_id=snapshot.snapshot_id,
+                snapshot_id=self._require_snapshot(context).snapshot_id,
                 arguments=arguments,
             )
         )
+        context.tool_calls += 1
         if not response.success:
             error = response.error or {}
             raise LoopStepError(
@@ -491,6 +501,33 @@ class AnalysisLoop:
                 "只能引用 evidence 中的 evidence_id；无证据支撑的结论写入 inferences 并给出 verification。"
             ),
         }
+
+    @staticmethod
+    def _require_snapshot(context: LoopContext) -> ContextSnapshot:
+        if context.snapshot is None:
+            raise LoopStepError("上下文快照尚未生成", details={"task": context.task_ref})
+        return context.snapshot
+
+    @staticmethod
+    def _require_git(context: LoopContext) -> GitProvider:
+        if context.git is None:
+            raise LoopStepError("Git 提供者尚未初始化", details={"task": context.task_ref})
+        return context.git
+
+    @staticmethod
+    def _result(context: LoopContext) -> AnalysisLoopResult:
+        snapshot = AnalysisLoop._require_snapshot(context)
+        return AnalysisLoopResult(
+            task=context.task,
+            snapshot=snapshot,
+            evidence=dict(context.evidence),
+            tool_calls=context.tool_calls,
+            output=context.output,
+            verification=context.verification,
+            report=context.report,
+            token_usage=dict(context.token_usage),
+            agent_run_id=context.agent_run_id,
+        )
 
     async def _fail(self, task_ref: str, *, stage: str, exc: Exception, actor: str) -> None:
         """把任务推进到 failed 并记录阶段与错误码；转移本身失败时只记日志。"""

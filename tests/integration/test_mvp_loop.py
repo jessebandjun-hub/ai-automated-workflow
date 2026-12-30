@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -23,6 +24,7 @@ from mvp_harness import (  # noqa: E402
     build_harness,
 )
 
+from packages.common.errors import UpstreamError  # noqa: E402
 from packages.schemas.agent import Fact  # noqa: E402
 from packages.schemas.evidence import compute_snippet_hash  # noqa: E402
 from services.agents.analysis import AnalysisOutput  # noqa: E402
@@ -33,6 +35,9 @@ from services.agents.evidence import (  # noqa: E402
     verify_evidence,
 )
 from services.context.snapshot import REASON_COMMIT_CHANGED, verify_snapshot  # noqa: E402
+from services.model_gateway.errors import ModelUnavailableError  # noqa: E402
+from services.model_gateway.providers import ProviderResult  # noqa: E402
+from services.orchestrator.graph import AnalysisGraph  # noqa: E402
 from services.project.ignore_rules import build_path_rules  # noqa: E402
 from services.tool_gateway.errors import (  # noqa: E402
     PATH_NOT_AUTHORIZED,
@@ -258,3 +263,46 @@ async def test_forged_reference_fails_task_and_low_confidence_blocks(tmp_path: P
     assert cautious_result.verification is not None
     assert cautious_result.verification.ok
     assert cautious_result.report is not None
+
+
+async def test_graph_orchestration_matches_sequential_loop(harness: MvpHarness) -> None:
+    """LangGraph 编排与顺序执行产出一致的状态轨迹与结果。"""
+    task_no = await create_task(harness)
+    graph = AnalysisGraph(harness.loop, checkpointer=MemorySaver())
+
+    result = await graph.run(task_ref=task_no)
+    events = await harness.tasks.list_events(task_no)
+
+    assert [event.to_status for event in events] == [
+        "created",
+        "context_loading",
+        "analyzing",
+        "designing",
+    ]
+    assert result.task.status == "designing"
+    assert result.verification is not None
+    assert result.verification.ok
+    assert result.report is not None
+    assert len(harness.audit.records) == result.tool_calls
+
+
+async def test_graph_marks_task_failed_and_reraises_model_error(harness: MvpHarness) -> None:
+    """模型不可用时任务转 failed（事件记录阶段与错误码），图结束后重新抛出异常。"""
+    task_no = await create_task(harness)
+
+    async def _boom(**_kwargs: Any) -> ProviderResult:
+        raise UpstreamError("模型不可用")
+
+    harness.provider.complete = _boom  # type: ignore[method-assign]
+    graph = AnalysisGraph(harness.loop)
+
+    with pytest.raises(ModelUnavailableError):
+        await graph.run(task_ref=task_no)
+
+    task = await harness.tasks.get(task_no)
+    events = await harness.tasks.list_events(task_no)
+    assert task.status == "failed"
+    assert events[-1].to_status == "failed"
+    assert events[-1].payload.get("stage") == "analyzing"
+    assert events[-1].payload.get("error_code")
+    assert harness.runs.records[-1].status == "failed"
