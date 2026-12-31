@@ -62,8 +62,11 @@ def test_models_endpoint_lists_catalog() -> None:
     assert response.status_code == 200
     models = response.json()
     assert models, "模型目录不应为空"
-    # Q-03 未确认前全部条目保持未启用，路由不会发起外部调用
-    assert all(model["enabled"] is False for model in models)
+    # 当前仅启用内网 high 档模型，其余占位条目保持停用
+    enabled = [model for model in models if model["enabled"]]
+    assert [model["model_id"] for model in enabled] == ["openai/deepseek-v4-flash"]
+    assert enabled[0]["tier"] == "high"
+    assert enabled[0]["local"] is True
 
 
 def test_current_user_endpoint() -> None:

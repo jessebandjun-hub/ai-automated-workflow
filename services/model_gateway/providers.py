@@ -41,8 +41,16 @@ class ModelProvider(Protocol):
 class LiteLLMProvider:
     """通过 LiteLLM 统一接入本地与云端模型。"""
 
-    def __init__(self, *, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+        api_base: str = "",
+        api_key: str = "",
+    ) -> None:
         self._timeout_seconds = timeout_seconds
+        self._api_base = api_base
+        self._api_key = api_key
 
     async def complete(
         self,
@@ -54,6 +62,11 @@ class LiteLLMProvider:
     ) -> ProviderResult:
         litellm = importlib.import_module("litellm")
         started = time.perf_counter()
+        kwargs: dict[str, Any] = {}
+        if self._api_base:
+            kwargs["api_base"] = self._api_base
+        if self._api_key:
+            kwargs["api_key"] = self._api_key
         try:
             response: Any = await litellm.acompletion(
                 model=model.model_id,
@@ -61,6 +74,7 @@ class LiteLLMProvider:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout=self._timeout_seconds,
+                **kwargs,
             )
         except Exception as exc:
             raise UpstreamError(

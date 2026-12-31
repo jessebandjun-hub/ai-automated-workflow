@@ -191,8 +191,18 @@ class AgentRunner:
             attempt=1,
             input=payload,
         )
+        schema = json.dumps(
+            spec.output_model.model_json_schema(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        system_content = (
+            f"{prompt.body}\n\n"
+            "【输出 JSON Schema】\n"
+            f"只返回符合以下 JSON Schema 的 JSON 对象，不得增删字段或改变字段类型：\n{schema}"
+        )
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": prompt.body},
+            {"role": "system", "content": system_content},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, sort_keys=True)},
         ]
         records: list[UsageRecord] = []

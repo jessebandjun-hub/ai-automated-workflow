@@ -51,7 +51,7 @@ uv run python -m services.worker
 
 1. 开发模式登录需 `EDA_AUTH_DEV_MODE=true` 且非生产环境。新账号默认为 developer；项目配置需要由平台管理员审核，方案需项目 approver 或平台管理员审批，请预先安排管理员账号。
 2. 在项目管理中登记 GitLab 仓库、分支和审批人。表单生成配置时默认只使用本地模型；代码目录不在默认范围时调整高级 YAML。Git 只读凭证通过环境变量提供。提交人审核前可在项目列表看到自己的申请，配置被驳回后可直接在原项目修改并重新提交。
-3. `configs/models.yaml` 默认全部停用。启用一个实际可用的 `high` 档模型，按提供方配置运行环境；`no_egress` 项目只选择 `local: true` 的本地模型。切勿在仓库中保存密钥。API 与 Worker 需使用相同配置。未配置时可先使用测试中的脚本化模型验证逻辑。
+3. `configs/models.yaml` 当前启用了内网 OpenAI 兼容端点上的 `deepseek-v4-flash`（`high` 档，`local: true`）。在 `.env` 中配置 `EDA_MODEL_API_BASE`（例如 `http://172.20.62.200:8081/v1`）和 `EDA_MODEL_API_KEY`，模型网关会将其传给 LiteLLM 的 `api_base` / `api_key`；密钥只由环境注入，切勿在仓库或配置文件中保存。`no_egress` 项目只选择 `local: true` 的模型。API 与 Worker 需使用相同配置。未配置时可先使用测试中的脚本化模型验证逻辑。
 4. 进入研发任务，创建并启动。只有平台管理员、项目维护者或任务创建者可以启动、取消与恢复任务；新建任务时只列出当前用户具有维护者或开发者角色的已生效项目。若状态持续不变，先确认 Worker 已启动且与 API 连接同一数据库。报告与审批分别在任务详情和审批中心查看。
 
 ### 执行与恢复边界

@@ -1,8 +1,16 @@
 # 模型目录与档位（docs/01 第 9 节）。
-# Q-03（模型部署方式与可用模型清单）未确认前全部 enabled: false：
 # 路由找不到可用模型时返回 MODEL_UNAVAILABLE，不会发起任何外部调用。
-# 确认后把对应条目改为 enabled: true，并按实际单价与本地/云端属性调整。
+# 密钥与端点由 EDA_MODEL_API_KEY / EDA_MODEL_API_BASE 环境变量注入，不写在本文件。
 models:
+  # 内网 OpenAI 兼容推理端点；分析（analyzing）与方案设计（design）阶段使用 high 档。
+  - name: deepseek-v4-flash
+    provider: openai
+    tier: high
+    local: true
+    enabled: true
+    price_prompt_per_1k: "0"
+    price_completion_per_1k: "0"
+
   - name: qwen2.5-coder:14b
     provider: ollama
     tier: light

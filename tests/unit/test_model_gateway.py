@@ -12,7 +12,7 @@ from packages.common.errors import InvalidArgumentError, UpstreamError
 from services.model_gateway.budget import TaskBudget
 from services.model_gateway.errors import BudgetExceededError, ModelUnavailableError
 from services.model_gateway.gateway import ModelGateway, ModelRequest
-from services.model_gateway.providers import ProviderResult
+from services.model_gateway.providers import LiteLLMProvider, ProviderResult
 from services.model_gateway.router import (
     DEFAULT_TIER,
     ModelCatalog,
@@ -253,3 +253,40 @@ async def test_non_retryable_error_is_not_downgraded(catalog: ModelCatalog) -> N
     with pytest.raises(InvalidArgumentError):
         await gateway.complete(ModelRequest(messages=MESSAGES, stage="project_resolve"))
     assert len(provider.calls) == 1
+
+
+async def test_litellm_provider_forwards_endpoint_config(
+    catalog: ModelCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    captured: dict[str, object] = {}
+
+    async def fake_acompletion(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content='{"ok": true}'))],
+            usage=types.SimpleNamespace(prompt_tokens=12, completion_tokens=4),
+        )
+
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(acompletion=fake_acompletion))
+    provider = LiteLLMProvider(
+        timeout_seconds=30,
+        api_base="http://127.0.0.1:8081/v1",
+        api_key="test-key",
+    )
+    result = await provider.complete(
+        model=catalog.models[2],
+        messages=MESSAGES,
+        temperature=0.2,
+        max_tokens=100,
+    )
+
+    assert captured["model"] == "openai/cloud-high"
+    assert captured["api_base"] == "http://127.0.0.1:8081/v1"
+    assert captured["api_key"] == "test-key"
+    assert captured["timeout"] == 30
+    assert result.content == '{"ok": true}'
+    assert result.usage.prompt == 12
+    assert result.usage.completion == 4

@@ -57,9 +57,11 @@ class Settings(BaseSettings):
     tool_rate_limit_per_minute: int = 120
     tool_max_result_bytes: int = 524_288
 
-    # 模型网关（P2）
+    # 模型网关（P2）：OpenAI 兼容端点，密钥仅由环境注入
     model_config_file: str = "configs/models.yaml"
     model_timeout_seconds: int = 60
+    model_api_base: str = ""
+    model_api_key: SecretStr = SecretStr("")
 
     # 鉴权
     jwt_secret: str = Field(min_length=32, default="change-me-in-production-0000000000")

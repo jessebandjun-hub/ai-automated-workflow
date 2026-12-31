@@ -128,6 +128,8 @@ async def test_runner_success_persists_run(prompt_dir: Path) -> None:
     assert store.finished[0]["token_usage"]["calls"] == 1
     assert gateway.requests[0].messages[0]["role"] == "system"
     assert "【不可违反条款】" in gateway.requests[0].messages[0]["content"]
+    assert "【输出 JSON Schema】" in gateway.requests[0].messages[0]["content"]
+    assert '"evidence_refs"' in gateway.requests[0].messages[0]["content"]
 
 
 async def test_runner_retries_on_format_error_then_succeeds(prompt_dir: Path) -> None:

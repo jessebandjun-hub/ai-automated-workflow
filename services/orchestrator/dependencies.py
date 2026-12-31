@@ -60,7 +60,11 @@ def build_sql_dependencies(
         gateway=ModelGateway(
             catalog=catalog or load_model_catalog(Path(config.model_config_file)),
             provider=model_provider
-            or LiteLLMProvider(timeout_seconds=config.model_timeout_seconds),
+            or LiteLLMProvider(
+                timeout_seconds=config.model_timeout_seconds,
+                api_base=config.model_api_base,
+                api_key=config.model_api_key.get_secret_value(),
+            ),
         ),
         store=SqlAgentRunStore(session),
     )
